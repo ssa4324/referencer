@@ -28,10 +28,33 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Build and publish Windows release
+      - name: Build Windows installer
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           npm run build:release
-          npx electron-builder --win nsis --publish always
+          npx electron-builder --win nsis --publish never
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $ref = "${{ github.ref_name }}"
+          $tag = if ($ref -like "v*") { $ref } else { "v$ver" }
+          $assets = @(
+            "release/Referencer-Setup-$ver-x64.exe"
+            "release/Referencer-Setup-$ver-x64.exe.blockmap"
+            "release/latest.yml"
+          )
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag --json url | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevPref
+          if ($exists) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "Referencer $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
