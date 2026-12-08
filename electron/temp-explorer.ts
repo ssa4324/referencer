@@ -30,7 +30,13 @@ import type {
   WorkspaceConfig,
 } from '../src/core/types';
 import { moveFileSafe, pathExists } from './fs-executor';
-import { acquireWorkspaceMutationLock, mapWithConcurrency, toFsKey } from './path-utils';
+import {
+  acquireWorkspaceMutationLock,
+  isRelOutside,
+  mapWithConcurrency,
+  resolveRealWithAncestor,
+  toFsKey,
+} from './path-utils';
 import { isUncPath } from './security';
 import {
   appendHistoryBatch,
@@ -38,14 +44,6 @@ import {
   getMetaDir,
   updateDraftState,
 } from './store';
-
-function isRelOutside(relative: string): boolean {
-  return (
-    relative === '..' ||
-    relative.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relative)
-  );
-}
 
 function resolveScopedPath(baseDir: string, relPath: string): string {
   const cleanRel = normalizeRel(relPath);
@@ -58,32 +56,6 @@ function resolveScopedPath(baseDir: string, relPath: string): string {
     throw new Error(`Invalid path outside Base Folder: ${relPath}`);
   }
   return resolvedTarget;
-}
-
-async function resolveRealWithAncestor(targetPath: string): Promise<string> {
-  const abs = path.resolve(targetPath);
-  const trailing: string[] = [];
-  let cursor = abs;
-
-  while (true) {
-    try {
-      const real = await fs.realpath(cursor);
-      return trailing.length > 0
-        ? path.resolve(real, ...trailing.reverse())
-        : real;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT') {
-        throw err;
-      }
-      const parent = path.dirname(cursor);
-      if (parent === cursor) {
-        return abs;
-      }
-      trailing.push(path.basename(cursor));
-      cursor = parent;
-    }
-  }
 }
 
 export async function assertRealPathInside(

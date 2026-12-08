@@ -1,9 +1,14 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { statFilesForStaging, undoTransactionBatch } from '../electron/fs-executor';
-import { getFinalBaseDir, loadHistory, saveWorkspace } from '../electron/store';
+import {
+  appendHistoryBatch,
+  getFinalBaseDir,
+  loadHistory,
+  saveWorkspace,
+} from '../electron/store';
 import { finalizeVirtualDraftToBase } from '../electron/temp-explorer';
 import { addClassNode, createDefaultWorkspace } from '../src/core/hierarchy';
 import type { StagedFile } from '../src/core/types';
@@ -22,6 +27,7 @@ async function makeTempDir(prefix: string): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(
     tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true }))
   );
@@ -184,5 +190,73 @@ describe('fs-executor & undo integration', () => {
     const names = collected.map((c) => `${c.originalName}${c.ext}`);
 
     expect(names).toEqual(['archive.zip', 'backup.rar', 'README', 'report.pdf']);
+  });
+
+  it('allows undo when workspace root aliases resolve canonically and still blocks paths outside workspace', async () => {
+    const baseTemp = await makeTempDir('referencer-alias-');
+    const shortRoot = path.join(baseTemp, 'RUNNER~1_ws');
+    const canonicalRoot = path.join(baseTemp, 'runneradmin_ws');
+    const vaultDir = path.join(shortRoot, 'Vault');
+    await fs.mkdir(vaultDir, { recursive: true });
+
+    const ws = createDefaultWorkspace(shortRoot);
+    ws.baseFolderName = 'Vault';
+    await saveWorkspace(ws);
+
+    const shortTarget = path.join(vaultDir, '1.1_doc.pdf');
+    await fs.writeFile(shortTarget, 'alias-data');
+
+    const origRealpath = fs.realpath.bind(fs);
+    vi.spyOn(fs, 'realpath').mockImplementation(async (p) => {
+      const s = path.resolve(String(p));
+      if (s === shortRoot || s.startsWith(`${shortRoot}${path.sep}`)) {
+        return canonicalRoot + s.slice(shortRoot.length);
+      }
+      return origRealpath(p);
+    });
+
+    await appendHistoryBatch(shortRoot, {
+      id: 'alias-batch',
+      timestampIso: new Date().toISOString(),
+      mode: 'copy',
+      summary: 'Alias path copy',
+      createdDirs: [vaultDir],
+      items: [
+        {
+          sourcePath: path.join(baseTemp, 'inbox', 'doc.pdf'),
+          targetPath: shortTarget,
+          mode: 'copy',
+        },
+      ],
+      reverted: false,
+    });
+
+    const updated = await undoTransactionBatch(shortRoot, 'alias-batch');
+    expect(updated.find((b) => b.id === 'alias-batch')?.reverted).toBe(true);
+    await expect(fs.access(shortTarget)).rejects.toThrow();
+
+    // Verify genuine out-of-workspace target paths are still rejected
+    const outsideFile = path.join(baseTemp, 'outside.pdf');
+    await fs.writeFile(outsideFile, 'outside');
+    await appendHistoryBatch(shortRoot, {
+      id: 'escape-batch',
+      timestampIso: new Date().toISOString(),
+      mode: 'copy',
+      summary: 'Outside escape attempt',
+      createdDirs: [],
+      items: [
+        {
+          sourcePath: path.join(baseTemp, 'inbox', 'outside.pdf'),
+          targetPath: outsideFile,
+          mode: 'copy',
+        },
+      ],
+      reverted: false,
+    });
+
+    await expect(undoTransactionBatch(shortRoot, 'escape-batch')).rejects.toThrow(
+      /outside workspace/i
+    );
+    expect(await fs.readFile(outsideFile, 'utf-8')).toBe('outside');
   });
 });

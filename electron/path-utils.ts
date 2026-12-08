@@ -1,4 +1,44 @@
+import fs from 'node:fs/promises';
 import path from 'node:path';
+
+export function isRelOutside(relative: string): boolean {
+  return (
+    relative === '..' ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  );
+}
+
+/**
+ * Resolves the canonical real path for `targetPath` by walking up until an
+ * existing ancestor is found, resolving symlinks and Windows 8.3 short names,
+ * and re-attaching non-existent trailing path segments.
+ */
+export async function resolveRealWithAncestor(targetPath: string): Promise<string> {
+  const abs = path.resolve(targetPath);
+  const trailing: string[] = [];
+  let cursor = abs;
+
+  while (true) {
+    try {
+      const real = await fs.realpath(cursor);
+      return trailing.length > 0
+        ? path.resolve(real, ...trailing.reverse())
+        : real;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') {
+        throw err;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return abs;
+      }
+      trailing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
 
 export function toFsKey(targetPath: string): string {
   const resolved = path.resolve(targetPath);

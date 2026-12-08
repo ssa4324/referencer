@@ -2,17 +2,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { TransactionBatch } from '../src/core/types';
-import { acquireWorkspaceMutationLock, mapWithConcurrency, toFsKey } from './path-utils';
+import {
+  acquireWorkspaceMutationLock,
+  isRelOutside,
+  mapWithConcurrency,
+  resolveRealWithAncestor,
+  toFsKey,
+} from './path-utils';
 import { loadHistory, updateHistory } from './store';
 import { isUncPath } from './security';
-
-function isRelOutsideFs(relative: string): boolean {
-  return (
-    relative === '..' ||
-    relative.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relative)
-  );
-}
 
 export async function pathExists(targetPath: string): Promise<boolean> {
   try {
@@ -117,7 +115,7 @@ async function resolveSafeLocalTarget(
   if (!realPath || isUncPath(realPath)) return null;
   if (
     allowedRootReal &&
-    isRelOutsideFs(path.relative(allowedRootReal, realPath))
+    isRelOutside(path.relative(allowedRootReal, realPath))
   ) {
     return null;
   }
@@ -266,12 +264,20 @@ async function assertContainedInWorkspace(
     throw new Error(`Invalid ${label} path in history batch.`);
   }
   const resolved = path.resolve(candidatePath);
-  if (isRelOutsideFs(path.relative(path.resolve(realRoot), resolved))) {
-    throw new Error(`Refusing to modify ${label} outside workspace.`);
+  const linkStat = await fs.lstat(resolved).catch(() => null);
+  if (linkStat?.isSymbolicLink()) {
+    const linkTarget = await fs.realpath(resolved).catch(() => null);
+    if (!linkTarget || isUncPath(linkTarget) || isRelOutside(path.relative(realRoot, linkTarget))) {
+      throw new Error(`Refusing to modify symlinked ${label} outside workspace.`);
+    }
   }
-  const realCandidate = await fs.realpath(resolved).catch(() => null);
-  if (realCandidate && (isUncPath(realCandidate) || isRelOutsideFs(path.relative(realRoot, realCandidate)))) {
-    throw new Error(`Refusing to modify symlinked ${label} outside workspace.`);
+  const realCandidate = await resolveRealWithAncestor(resolved).catch(() => null);
+  if (
+    !realCandidate ||
+    isUncPath(realCandidate) ||
+    isRelOutside(path.relative(realRoot, realCandidate))
+  ) {
+    throw new Error(`Refusing to modify ${label} outside workspace.`);
   }
 }
 
@@ -282,7 +288,7 @@ export async function undoTransactionBatch(
   const releaseLock = acquireWorkspaceMutationLock(rootPath, 'undo or finalize');
 
   try {
-    const realRoot = await fs.realpath(rootPath).catch(() => path.resolve(rootPath));
+    const realRoot = await resolveRealWithAncestor(rootPath).catch(() => path.resolve(rootPath));
     const history = await loadHistory(rootPath);
     const targetIdx = history.findIndex((b) => b.id === batchId);
     if (targetIdx === -1) {
