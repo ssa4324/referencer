@@ -1,0 +1,13 @@
+node_modules/
+dist/
+dist-electron/
+release/
+.referencer/
+audit-test-sandbox/
+big-messy-suggestion-sandbox/
+demo-index-routing-test/
+dummy-import-test/
+sample-auto-route-inbox/
+*.log
+.DS_Store
+Thumbs.db
