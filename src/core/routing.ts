@@ -1,5 +1,17 @@
 import { flattenTree } from './hierarchy';
+import {
+  CANONICAL_UPPER_ACRONYMS,
+  formatSmartWord,
+  NON_ACRONYM_CONSONANT_WORDS,
+  splitCleanCamelCase,
+} from './origFormat';
 import { sanitizeWindowsName } from './pattern';
+import {
+  extractPeriodFromWhereabouts,
+  FORM_CLAUSE_QUALIFIERS,
+  MONTH_INDEX_BY_NAME,
+  stripSpansFromText,
+} from './period';
 import type {
   ClassAutoMatchRule,
   ClassNode,
@@ -448,6 +460,18 @@ function isDateLikeDigitToken(digitsStr: string): boolean {
   return false;
 }
 
+function isTrailingDmyDateChain(segments: NumericChainSegment[]): boolean {
+  return (
+    segments.length >= 3 &&
+    segments[0].num >= 1 &&
+    segments[0].num <= 31 &&
+    segments[1].num >= 1 &&
+    segments[1].num <= 31 &&
+    segments[1].sepBefore === segments[2].sepBefore &&
+    isDateLikeDigitToken(segments[2].raw)
+  );
+}
+
 function isLeadingCalendarDateChain(segments: NumericChainSegment[]): boolean {
   if (
     segments.length >= 2 &&
@@ -456,15 +480,7 @@ function isLeadingCalendarDateChain(segments: NumericChainSegment[]): boolean {
   ) {
     return true;
   }
-  if (
-    segments.length >= 3 &&
-    isDateLikeDigitToken(segments[2].raw) &&
-    segments[0].num <= 31 &&
-    segments[1].num <= 31
-  ) {
-    return true;
-  }
-  return false;
+  return isTrailingDmyDateChain(segments);
 }
 
 function parseLeadingNumericChain(stem: string): NumericChainSegment[] | null {
@@ -731,9 +747,12 @@ export function stripNodeIndexPrefixFromOrig(
   }
 
   const k = targetSegments.length;
-  // Avoid treating a trailing 4/8-digit year/date token as a sequence number;
-  // strip the exact class prefix (e.g., 1.1.1 in 1.1.1.2026_audit) while keeping 2026 in orig.
-  const nextIsDateLike = k < segments.length && isDateLikeDigitToken(segments[k].raw);
+  // Avoid treating a trailing 4/8-digit year/date token or full DMY calendar date chain as a sequence number;
+  // strip the exact class prefix (e.g., 1.1.1 in 1.1.1.2026_audit or 1.1 in 1.1_15-05-2026_stmt) while keeping the date in orig.
+  const nextIsDateLike =
+    k < segments.length &&
+    (isDateLikeDigitToken(segments[k].raw) ||
+      isTrailingDmyDateChain(segments.slice(k)));
   if (nextIsDateLike && k === 1 && segments[0].num <= 31) {
     return originalName;
   }
@@ -784,9 +803,12 @@ function matchLeadingIndexAgainstTree(
     const entry = entriesBySegKey.get(segKey);
     if (!entry) continue;
 
-    // Avoid treating calendar dates like 04-01-2026 or trailing year tokens (e.g. 1.1.1.2026)
+    // Avoid treating calendar dates like 04-01-2026 or trailing year/DMY date chains (e.g. 1.1.1.2026, 1.1_15-05-2026_stmt)
     // as a class+seq pair; for k >= 2 or non-date codes, fall through to exact classCode match.
-    const nextIsDateLike = k < segments.length && isDateLikeDigitToken(segments[k].raw);
+    const nextIsDateLike =
+      k < segments.length &&
+      (isDateLikeDigitToken(segments[k].raw) ||
+        isTrailingDmyDateChain(segments.slice(k)));
     if (nextIsDateLike && k === 1 && segments[0].num <= 31) {
       continue;
     }
@@ -876,48 +898,6 @@ function compileTreeAutoRules(
   }
   return compiled;
 }
-
-const SHORT_MONTHS = [
-  'Jan',
-  'Feb',
-  'Mar',
-  'Apr',
-  'May',
-  'Jun',
-  'Jul',
-  'Aug',
-  'Sep',
-  'Oct',
-  'Nov',
-  'Dec',
-] as const;
-
-const MONTH_INDEX_BY_NAME: Record<string, number> = {
-  jan: 1,
-  january: 1,
-  feb: 2,
-  february: 2,
-  mar: 3,
-  march: 3,
-  apr: 4,
-  april: 4,
-  may: 5,
-  jun: 6,
-  june: 6,
-  jul: 7,
-  july: 7,
-  aug: 8,
-  august: 8,
-  sep: 9,
-  sept: 9,
-  september: 9,
-  oct: 10,
-  october: 10,
-  nov: 11,
-  november: 11,
-  dec: 12,
-  december: 12,
-};
 
 const FORMAT_LEAF_WORDS = new Set([
   'json',
@@ -1145,456 +1125,6 @@ const ALLOCATION_NOISE_WORDS = new Set([
   'returns',
 ]);
 
-const MONTH_ALT =
-  'january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec';
-
-function formatShortMonthYear(month1Based: number, yearStr: string): string {
-  const shortMon = SHORT_MONTHS[month1Based - 1] ?? 'Jan';
-  const cleanYear = yearStr.length === 4 ? yearStr.slice(2) : yearStr;
-  return `${shortMon}${cleanYear}`;
-}
-
-interface ExtractedPeriod {
-  token: string;
-  spans: Array<[number, number]>;
-}
-
-function formatFyRangeToken(tag: string, rawY1: string, rawY2: string): string | null {
-  const n1 = Number.parseInt(rawY1, 10);
-  const n2 = Number.parseInt(rawY2, 10);
-  if (Number.isNaN(n1) || Number.isNaN(n2)) return null;
-  const fullY1 = rawY1.length === 4 ? n1 : 2000 + n1;
-  const fullY2 =
-    rawY2.length === 4
-      ? n2
-      : n2 === 0 && fullY1 % 100 === 99
-        ? fullY1 + 1
-        : Math.floor(fullY1 / 100) * 100 + n2;
-  if (fullY2 !== fullY1 + 1) return null;
-  const yy1 = String(fullY1).slice(2);
-  const yy2 = String(fullY2).slice(2);
-  return `${tag}${yy1}-${yy2}`;
-}
-
-function extractPeriodFromText(text: string): ExtractedPeriod | null {
-  if (!text) return null;
-
-  // 1. Month range + Year (e.g. "Apr-Jun 2026", "Jan_to_Mar26", "Apr26-Mar27")
-  const rangeRe = new RegExp(
-    `(?<![a-z])(${MONTH_ALT})(?:[-_.\\s']*(19\\d{2}|20\\d{2}|[1-3]\\d))?(?:[-_.\\s]+to[-_.\\s]+|[-_.\\s/]+)(${MONTH_ALT})[-_.\\s']*(19\\d{2}|20\\d{2}|[1-3]\\d)(?!\\d)`,
-    'i'
-  );
-  const rangeM = rangeRe.exec(text);
-  if (rangeM) {
-    const m1 = MONTH_INDEX_BY_NAME[rangeM[1].toLowerCase()];
-    const m2 = MONTH_INDEX_BY_NAME[rangeM[3].toLowerCase()];
-    if (m1 && m2) {
-      const yy2 = rangeM[4].length === 4 ? rangeM[4].slice(2) : rangeM[4];
-      const yy1 = rangeM[2]
-        ? rangeM[2].length === 4
-          ? rangeM[2].slice(2)
-          : rangeM[2]
-        : null;
-      const token =
-        yy1 && yy1 !== yy2
-          ? `${SHORT_MONTHS[m1 - 1]}${yy1}-${SHORT_MONTHS[m2 - 1]}${yy2}`
-          : `${SHORT_MONTHS[m1 - 1]}-${SHORT_MONTHS[m2 - 1]}${yy2}`;
-      return {
-        token,
-        spans: [[rangeM.index, rangeM.index + rangeM[0].length]],
-      };
-    }
-  }
-
-  // 2. DD + Mon + Year (e.g. "15-May-2026", "15th May 26", "15May26")
-  const dmyNameRe = new RegExp(
-    `(?<![a-z\\d])(\\d{1,2})(?:st|nd|rd|th)?[-_.\\s]*(${MONTH_ALT})[-_.\\s']*(19\\d{2}|20\\d{2}|[1-3]\\d)(?!\\d)`,
-    'i'
-  );
-  const dmyNameM = dmyNameRe.exec(text);
-  if (dmyNameM) {
-    const beforeDmy = text.slice(0, dmyNameM.index).match(/([a-z]+)[-_.\s]+$/i);
-    const prevWordIsFormQualifier =
-      beforeDmy !== null &&
-      FORM_CLAUSE_QUALIFIERS.has(beforeDmy[1].toLowerCase());
-    const day = Number.parseInt(dmyNameM[1], 10);
-    const mon = MONTH_INDEX_BY_NAME[dmyNameM[2].toLowerCase()];
-    if (!prevWordIsFormQualifier && mon && day >= 1 && day <= 31) {
-      return {
-        token: formatShortMonthYear(mon, dmyNameM[3]),
-        spans: [[dmyNameM.index, dmyNameM.index + dmyNameM[0].length]],
-      };
-    }
-  }
-
-  // 2b. Mon + DD + Year (e.g. "May 18, 2026", "May-18th-2026")
-  const mdyNameRe = new RegExp(
-    `(?<![a-z])(${MONTH_ALT})[-_.\\s]+(\\d{1,2})(?:st|nd|rd|th)?[-_.,\\s']+(19\\d{2}|20\\d{2}|[1-3]\\d)(?!\\d)`,
-    'i'
-  );
-  const mdyNameM = mdyNameRe.exec(text);
-  if (mdyNameM) {
-    const day = Number.parseInt(mdyNameM[2], 10);
-    const mon = MONTH_INDEX_BY_NAME[mdyNameM[1].toLowerCase()];
-    if (mon && day >= 1 && day <= 31) {
-      return {
-        token: formatShortMonthYear(mon, mdyNameM[3]),
-        spans: [[mdyNameM.index, mdyNameM.index + mdyNameM[0].length]],
-      };
-    }
-  }
-
-  // 3. Mon + Year (e.g. "May26", "May-2026", "May_26", "May 2026", "May'26")
-  const monYearRe = new RegExp(
-    `(?<![a-z])(${MONTH_ALT})[-_.\\s']*(19\\d{2}|20\\d{2}|[1-3]\\d)(?!\\d)`,
-    'i'
-  );
-  const monYearM = monYearRe.exec(text);
-  if (monYearM) {
-    const mon = MONTH_INDEX_BY_NAME[monYearM[1].toLowerCase()];
-    if (mon) {
-      return {
-        token: formatShortMonthYear(mon, monYearM[2]),
-        spans: [[monYearM.index, monYearM.index + monYearM[0].length]],
-      };
-    }
-  }
-
-  // 4. Year + Mon (e.g. "2026-May", "2026_May")
-  const yearMonRe = new RegExp(
-    `(?<!\\d)(19\\d{2}|20\\d{2})[-_.\\s]*(${MONTH_ALT})(?![a-z])`,
-    'i'
-  );
-  const yearMonM = yearMonRe.exec(text);
-  if (yearMonM) {
-    const mon = MONTH_INDEX_BY_NAME[yearMonM[2].toLowerCase()];
-    if (mon) {
-      return {
-        token: formatShortMonthYear(mon, yearMonM[1]),
-        spans: [[yearMonM.index, yearMonM.index + yearMonM[0].length]],
-      };
-    }
-  }
-
-  // 5. Quarter + optional FY/Year/Range (e.g. "Q4_FY26", "Q1-2026", "Q4_FY25-26", "Q4")
-  const quarterRe =
-    /(?<![a-z0-9])(Q[1-4])(?:[-_.\s]*(?:(?:F\.?\s*Y\.?|A\.?\s*Y\.?)[-_.\s]*)?(?:(19\d{2}|20\d{2}|[1-3]\d)(?:[-_/](?:19|20)?(\d{2}))?)?)?(?![a-z0-9])/i;
-  const qM = quarterRe.exec(text);
-  if (qM) {
-    const q = qM[1].toUpperCase();
-    const yr1 = qM[2] ? (qM[2].length === 4 ? qM[2].slice(2) : qM[2]) : '';
-    const yr2 = qM[3] ?? '';
-    const yr = yr1 && yr2 ? `FY${yr1}-${yr2}` : yr1;
-    return {
-      token: yr ? `${q}-${yr}` : q,
-      spans: [[qM.index, qM.index + qM[0].length]],
-    };
-  }
-
-  // 5b. Half-Year + FY/Year (e.g. "H1_FY26", "H2-2026", "H1_FY25-26")
-  const halfYearRe =
-    /(?<![a-z0-9])(H[12])[-_.\s]*(?:(?:F\.?\s*Y\.?|A\.?\s*Y\.?)[-_.\s]*)?(19\d{2}|20\d{2}|[1-3]\d)(?:[-_/](?:19|20)?(\d{2}))?(?![a-z0-9])/i;
-  const hM = halfYearRe.exec(text);
-  if (hM) {
-    const h = hM[1].toUpperCase();
-    const yr1 = hM[2].length === 4 ? hM[2].slice(2) : hM[2];
-    const yr = hM[3] ? `FY${yr1}-${hM[3]}` : yr1;
-    return {
-      token: `${h}-${yr}`,
-      spans: [[hM.index, hM.index + hM[0].length]],
-    };
-  }
-
-  // 6. Numeric full dates: ISO, DMY, MDY, short DMY (`18-05-26`), YYYYMMDD, DDMMYYYY
-  const ymdDashRe = /(?<!\d)(19\d{2}|20\d{2})[-_.](0?[1-9]|1[0-2])[-_.](0?[1-9]|[12]\d|3[01])(?!\d)/;
-  const ymdDashM = ymdDashRe.exec(text);
-  if (ymdDashM) {
-    return {
-      token: formatShortMonthYear(Number.parseInt(ymdDashM[2], 10), ymdDashM[1]),
-      spans: [[ymdDashM.index, ymdDashM.index + ymdDashM[0].length]],
-    };
-  }
-
-  const dmyDashRe = /(?<!\d)(0?[1-9]|[12]\d|3[01])[-_.](0?[1-9]|1[0-2])[-_.](19\d{2}|20\d{2})(?!\d)/;
-  const dmyDashM = dmyDashRe.exec(text);
-  if (dmyDashM) {
-    return {
-      token: formatShortMonthYear(Number.parseInt(dmyDashM[2], 10), dmyDashM[3]),
-      spans: [[dmyDashM.index, dmyDashM.index + dmyDashM[0].length]],
-    };
-  }
-
-  const mdyDashRe = /(?<!\d)(0?[1-9]|1[0-2])[-_.](1[3-9]|2\d|3[01])[-_.](19\d{2}|20\d{2})(?!\d)/;
-  const mdyDashM = mdyDashRe.exec(text);
-  if (mdyDashM) {
-    return {
-      token: formatShortMonthYear(Number.parseInt(mdyDashM[1], 10), mdyDashM[3]),
-      spans: [[mdyDashM.index, mdyDashM.index + mdyDashM[0].length]],
-    };
-  }
-
-  const dmyShortRe =
-    /(?<!\d[-_.])(?<![a-z0-9.])(0?[1-9]|[12]\d|3[01])([-_.])(0?[1-9]|1[0-2])\2(1[5-9]|[23]\d)(?![.\da-z])/i;
-  const dmyShortM = dmyShortRe.exec(text);
-  if (dmyShortM) {
-    return {
-      token: formatShortMonthYear(Number.parseInt(dmyShortM[3], 10), dmyShortM[4]),
-      spans: [[dmyShortM.index, dmyShortM.index + dmyShortM[0].length]],
-    };
-  }
-
-  const mdyShortRe =
-    /(?<!\d[-_.])(?<![a-z0-9.])(0?[1-9]|1[0-2])([-_.])(1[3-9]|2\d|3[01])\2(1[5-9]|[23]\d)(?![.\da-z])/i;
-  const mdyShortM = mdyShortRe.exec(text);
-  if (mdyShortM) {
-    return {
-      token: formatShortMonthYear(Number.parseInt(mdyShortM[1], 10), mdyShortM[4]),
-      spans: [[mdyShortM.index, mdyShortM.index + mdyShortM[0].length]],
-    };
-  }
-
-  const ymdCompactRe = /(?<!\d)(199\d|20[0-3]\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)/;
-  const ymdCompactM = ymdCompactRe.exec(text);
-  if (ymdCompactM) {
-    return {
-      token: formatShortMonthYear(
-        Number.parseInt(ymdCompactM[2], 10),
-        ymdCompactM[1]
-      ),
-      spans: [[ymdCompactM.index, ymdCompactM.index + ymdCompactM[0].length]],
-    };
-  }
-
-  const dmyCompactRe = /(?<!\d)(0[1-9]|[12]\d|3[01])(0[1-9]|1[0-2])(199\d|20[0-3]\d)(?!\d)/;
-  const dmyCompactM = dmyCompactRe.exec(text);
-  if (dmyCompactM) {
-    return {
-      token: formatShortMonthYear(
-        Number.parseInt(dmyCompactM[2], 10),
-        dmyCompactM[3]
-      ),
-      spans: [[dmyCompactM.index, dmyCompactM.index + dmyCompactM[0].length]],
-    };
-  }
-
-  // 7. Numeric Month+Year (e.g. "2026-05", "05-2026", "052026", "202605")
-  const ymDashRe = /(?<!\d)(19\d{2}|20\d{2})[-_.](0[1-9]|1[0-2])(?!\d)/;
-  const ymDashM = ymDashRe.exec(text);
-  if (ymDashM) {
-    return {
-      token: formatShortMonthYear(Number.parseInt(ymDashM[2], 10), ymDashM[1]),
-      spans: [[ymDashM.index, ymDashM.index + ymDashM[0].length]],
-    };
-  }
-
-  const myDashRe = /(?<!\d)(0[1-9]|1[0-2])[-_.](19\d{2}|20\d{2})(?!\d)/;
-  const myDashM = myDashRe.exec(text);
-  if (myDashM) {
-    return {
-      token: formatShortMonthYear(Number.parseInt(myDashM[1], 10), myDashM[2]),
-      spans: [[myDashM.index, myDashM.index + myDashM[0].length]],
-    };
-  }
-
-  const myCompactRe = /(?<!\d)(0[1-9]|1[0-2])(199\d|20[0-3]\d)(?!\d)/;
-  const myCompactM = myCompactRe.exec(text);
-  if (myCompactM) {
-    return {
-      token: formatShortMonthYear(
-        Number.parseInt(myCompactM[1], 10),
-        myCompactM[2]
-      ),
-      spans: [[myCompactM.index, myCompactM.index + myCompactM[0].length]],
-    };
-  }
-
-  const ymCompactRe = /(?<!\d)(199\d|20[0-3]\d)(0[1-9]|1[0-2])(?!\d)/;
-  const ymCompactM = ymCompactRe.exec(text);
-  if (ymCompactM) {
-    return {
-      token: formatShortMonthYear(
-        Number.parseInt(ymCompactM[2], 10),
-        ymCompactM[1]
-      ),
-      spans: [[ymCompactM.index, ymCompactM.index + ymCompactM[0].length]],
-    };
-  }
-
-  // 8. Explicit Fiscal/Assessment Year (e.g. "FY25-26", "F.Y. 2025-26", "AY26-27", "FY26")
-  const fyRangeRe =
-    /(?<![a-z0-9])(F\.?\s*Y\.?|A\.?\s*Y\.?)[-_.\s]*(?:((?:19|20)?\d{2})[-_\s/]+((?:19|20)?\d{2})|(19\d{2}|20\d{2}|[1-3]\d))(?![a-z0-9])/i;
-  const fyM = fyRangeRe.exec(text);
-  if (fyM) {
-    const tag = fyM[1].toUpperCase().replace(/[^A-Z]/g, '');
-    if (fyM[2] && fyM[3]) {
-      const rangeToken = formatFyRangeToken(tag, fyM[2], fyM[3]);
-      if (rangeToken) {
-        return {
-          token: rangeToken,
-          spans: [[fyM.index, fyM.index + fyM[0].length]],
-        };
-      }
-      const yy1 = fyM[2].length === 4 ? fyM[2].slice(2) : fyM[2].padStart(2, '0');
-      const yy2 = fyM[3].length === 4 ? fyM[3].slice(2) : fyM[3].padStart(2, '0');
-      return {
-        token: `${tag}${yy1}-${yy2}`,
-        spans: [[fyM.index, fyM.index + fyM[0].length]],
-      };
-    }
-    const singleRaw = fyM[4]!;
-    return {
-      token: `${tag}${singleRaw.length === 4 ? singleRaw.slice(2) : singleRaw}`,
-      spans: [[fyM.index, fyM.index + fyM[0].length]],
-    };
-  }
-
-  // 9. Bare consecutive fiscal-year range (e.g. "26-27", "2025-26", "2025-2026") -> `FY26-27`
-  const bareFyRangeRe =
-    /(?<!\d[-_.])(?<![a-z0-9.])((?:19|20)\d{2}|1[5-9]|[23]\d)[-_\s/]+((?:19|20)?\d{2})(?![.\da-z])/g;
-  for (const m of text.matchAll(bareFyRangeRe)) {
-    const rangeToken = formatFyRangeToken('FY', m[1], m[2]);
-    if (rangeToken && m.index !== undefined) {
-      return {
-        token: rangeToken,
-        spans: [[m.index, m.index + m[0].length]],
-      };
-    }
-  }
-
-  return null;
-}
-
-function extractStandaloneMonth(
-  text: string
-): { month: number; span: [number, number] } | null {
-  const re = new RegExp(`(?<![a-z])(${MONTH_ALT})(?![a-z])`, 'i');
-  const m = re.exec(text);
-  if (!m) return null;
-  const month = MONTH_INDEX_BY_NAME[m[1].toLowerCase()];
-  if (!month) return null;
-  let spanStart = m.index;
-  const prefixSlice = text.slice(0, m.index);
-  const dayPrefixM =
-    /(?:^|(?<![a-z0-9]))(\d{1,2})(?:st|nd|rd|th)?[-_.\s]*$/i.exec(prefixSlice);
-  if (dayPrefixM) {
-    const day = Number.parseInt(dayPrefixM[1], 10);
-    const beforeDay = prefixSlice
-      .slice(0, dayPrefixM.index)
-      .match(/([a-z]+)[-_.\s]+$/i);
-    const prevIsForm =
-      beforeDay !== null && FORM_CLAUSE_QUALIFIERS.has(beforeDay[1].toLowerCase());
-    if (!prevIsForm && day >= 1 && day <= 31) {
-      spanStart = dayPrefixM.index;
-    }
-  }
-  return { month, span: [spanStart, m.index + m[0].length] };
-}
-
-function extractStandaloneYearMatch(
-  text: string
-): { year: string; span: [number, number] } | null {
-  const m = /(?<![a-z0-9])(?:(?:FY|AY)[-_. \t]*)?(20[0-3]\d|199\d)(?![a-z0-9])/i.exec(
-    text
-  );
-  if (m) {
-    return { year: m[1], span: [m.index, m.index + m[0].length] };
-  }
-  const fyShort = /(?<![a-z0-9])(?:FY|AY)[-_. \t]*([1-3]\d)(?![a-z0-9])/i.exec(text);
-  return fyShort
-    ? { year: fyShort[1], span: [fyShort.index, fyShort.index + fyShort[0].length] }
-    : null;
-}
-
-function extractStandaloneYear(text: string): string | null {
-  return extractStandaloneYearMatch(text)?.year ?? null;
-}
-
-function extractPeriodFromWhereabouts(
-  originalName: string,
-  sourceDirs: string[]
-): {
-  period: string;
-  fileSpans: Array<[number, number]>;
-  source: 'filename' | 'folder';
-} | null {
-  const directFile = extractPeriodFromText(originalName);
-  if (directFile) {
-    return {
-      period: directFile.token,
-      fileSpans: directFile.spans,
-      source: 'filename',
-    };
-  }
-
-  // Month in filename + Year in folder path (e.g. `.../2026/GSTR1_May.json`)
-  const fileMonth = extractStandaloneMonth(originalName);
-  if (fileMonth) {
-    for (let i = sourceDirs.length - 1; i >= 0; i--) {
-      const dirYear = extractStandaloneYear(sourceDirs[i]);
-      if (dirYear) {
-        return {
-          period: formatShortMonthYear(fileMonth.month, dirYear),
-          fileSpans: [fileMonth.span],
-          source: 'filename',
-        };
-      }
-    }
-  }
-
-  // Period inside ancestor folders (deepest -> shallowest)
-  for (let i = sourceDirs.length - 1; i >= 0; i--) {
-    const dirPeriod = extractPeriodFromText(sourceDirs[i]);
-    if (dirPeriod) {
-      return {
-        period: dirPeriod.token,
-        fileSpans: [],
-        source: 'folder',
-      };
-    }
-  }
-
-  // Month folder + Year ancestor folder (e.g. `.../2026/May/download.json`)
-  for (let i = sourceDirs.length - 1; i >= 0; i--) {
-    const dirMon = extractStandaloneMonth(sourceDirs[i]);
-    if (!dirMon) continue;
-    for (let j = sourceDirs.length - 1; j >= 0; j--) {
-      if (j === i) continue;
-      const dirYear = extractStandaloneYear(sourceDirs[j]);
-      if (dirYear) {
-        return {
-          period: formatShortMonthYear(dirMon.month, dirYear),
-          fileSpans: [],
-          source: 'folder',
-        };
-      }
-    }
-    return {
-      period: SHORT_MONTHS[dirMon.month - 1],
-      fileSpans: [],
-      source: 'folder',
-    };
-  }
-
-  if (fileMonth) {
-    return {
-      period: SHORT_MONTHS[fileMonth.month - 1],
-      fileSpans: [fileMonth.span],
-      source: 'filename',
-    };
-  }
-
-  const fileYear = extractStandaloneYearMatch(originalName);
-  if (fileYear) {
-    return {
-      period: fileYear.year,
-      fileSpans: [fileYear.span],
-      source: 'filename',
-    };
-  }
-
-  return null;
-}
-
 function normalizedAlphaNum(raw: string): string {
   return raw.normalize('NFC').toLowerCase().replace(/[^a-z0-9]+/gu, '');
 }
@@ -1701,22 +1231,6 @@ function pickBranchSubjectParts(
   return { parentPart: null, leafPart: leaf, isSubtypeLeaf };
 }
 
-function stripSpansFromText(
-  text: string,
-  spans: Array<[number, number]>
-): string {
-  if (spans.length === 0) return text;
-  const sorted = [...spans].sort((a, b) => a[0] - b[0]);
-  let out = '';
-  let cur = 0;
-  for (const [start, end] of sorted) {
-    if (start > cur) out += text.slice(cur, start);
-    cur = Math.max(cur, end);
-  }
-  if (cur < text.length) out += text.slice(cur);
-  return out;
-}
-
 const COMMON_TERM_ALIASES: Record<string, string[]> = {
   stmt: ['statement', 'statements'],
   stmts: ['statement', 'statements'],
@@ -1749,105 +1263,6 @@ const COMMON_TERM_ALIASES: Record<string, string[]> = {
   accts: ['account', 'accounts', 'accounting'],
   dept: ['department'],
 };
-
-const CANONICAL_UPPER_ACRONYMS = new Set([
-  'gst',
-  'gstr',
-  'pan',
-  'tan',
-  'tds',
-  'tcs',
-  'itr',
-  'ais',
-  'tis',
-  'hsn',
-  'sac',
-  'itc',
-  'arn',
-  'din',
-  'cin',
-  'llp',
-  'epf',
-  'esic',
-  'esi',
-  'roc',
-  'mca',
-  'sebi',
-  'rbi',
-  'msme',
-  'neft',
-  'rtgs',
-  'imps',
-  'upi',
-  'emi',
-  'grn',
-  'boq',
-  'bom',
-  'loi',
-  'mou',
-  'nda',
-  'sla',
-  'kyc',
-  'brs',
-  'pnl',
-  'cdnr',
-  'cdnur',
-  'b2cl',
-  'b2cs',
-  'rcm',
-  'lut',
-  'sez',
-  'iec',
-  'fema',
-  'nri',
-  'huf',
-  'hr',
-  'it',
-  'id',
-  'ca',
-  'cs',
-  'cfo',
-  'ceo',
-  'po',
-  'so',
-  'od',
-  'cc',
-  'pf',
-  'fd',
-  'rd',
-  'hdfc',
-  'icici',
-  'sbi',
-  'idfc',
-  'hsbc',
-  'rbl',
-  'pnb',
-]);
-
-const NON_ACRONYM_CONSONANT_WORDS = new Set([
-  'pvt',
-  'ltd',
-  'mrs',
-  'pcs',
-  'qty',
-  'stmt',
-  'stmts',
-  'rcpt',
-  'vch',
-  'bldg',
-  'mgmt',
-  'ctrl',
-  'chln',
-  'drft',
-  'drwg',
-  'prsc',
-  'cntr',
-  'cnfr',
-  'trfr',
-  'mr',
-  'ms',
-  'dr',
-]);
 
 function isConsonantSkeletonOf(abbr: string, target: string): boolean {
   if (abbr.length < 4 || target.length < abbr.length + 2) return false;
@@ -1905,7 +1320,7 @@ function isTokenCoveredByBranch(
     branchTokenSet.has(normTok) ||
     branchTokenSet.has(low) ||
     branchCompactSet.has(compact) ||
-    subjectNorm.includes(compact)
+    (compact.length >= 4 && subjectNorm.includes(compact))
   ) {
     return true;
   }
@@ -1953,26 +1368,8 @@ function formatDescriptorToken(
   ) {
     return clean.toUpperCase();
   }
-  if (/^[a-z]/.test(clean) && !/[A-Z]/.test(clean)) {
-    return clean[0].toUpperCase() + clean.slice(1);
-  }
-  return clean;
+  return formatSmartWord(clean, 0, 1, learnedAcronyms);
 }
-
-const FORM_CLAUSE_QUALIFIERS = new Set([
-  'form',
-  'rule',
-  'clause',
-  'sec',
-  'section',
-  'sch',
-  'schedule',
-  'annex',
-  'annexure',
-  'chapter',
-  'chap',
-  'itr',
-]);
 
 const NUMERIC_QUALIFIER_PREFIX_WORDS = new Set([
   ...FORM_CLAUSE_QUALIFIERS,
@@ -2136,9 +1533,9 @@ export function buildSuggestedFileStem(params: {
       ' '
     );
   const rawSegments = withoutMachineNoise
-    .replace(/([\p{Ll}])([\p{Lu}])/gu, '$1 $2')
     .split(/[^a-zA-Z0-9]+/)
-    .filter(Boolean);
+    .filter(Boolean)
+    .flatMap((seg) => splitCleanCamelCase(seg, true));
 
   const candidateDescriptors: Array<{ text: string; isUmbrella: boolean }> = [];
   const seenExtras = new Set<string>();
@@ -2298,13 +1695,25 @@ export function buildSuggestedFileStem(params: {
 
   const dedupedDetails: string[] = [];
   const baseSubjectStr = [activeParent, activeLeaf].filter(Boolean).join('');
+  const usedDetailNormSet = new Set<string>(
+    [activeParent, activeLeaf]
+      .filter((s): s is string => Boolean(s))
+      .flatMap((s) => s.split(/[^A-Za-z0-9]+/))
+      .map((w) => normalizedAlphaNum(w))
+      .filter(Boolean)
+  );
   for (const extra of prunedDescriptors) {
-    if (
-      !normalizedAlphaNum(`${baseSubjectStr}${dedupedDetails.join('')}`).includes(
-        normalizedAlphaNum(extra)
-      )
-    ) {
+    const normExtra = normalizedAlphaNum(extra);
+    if (!normExtra) continue;
+    const isSubsumed =
+      normExtra.length >= 4
+        ? normalizedAlphaNum(`${baseSubjectStr}${dedupedDetails.join('')}`).includes(
+            normExtra
+          )
+        : usedDetailNormSet.has(normExtra);
+    if (!isSubsumed) {
       dedupedDetails.push(extra);
+      usedDetailNormSet.add(normExtra);
     }
   }
 

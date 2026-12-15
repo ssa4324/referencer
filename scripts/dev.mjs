@@ -20,7 +20,7 @@ async function startDev() {
   // Pre-warm main entry and dependency bundle before Electron requests the page
   server.warmupRequest('/src/renderer/main.tsx').catch(() => {});
 
-  const [mainCtx, preloadCtx] = await Promise.all([
+  const [mainCtx, preloadCtx, workerCtx] = await Promise.all([
     context({
       entryPoints: [path.join(rootDir, 'electron/main.ts')],
       outfile: path.join(rootDir, 'dist-electron/main.cjs'),
@@ -41,10 +41,20 @@ async function startDev() {
       external: ['electron'],
       sourcemap: true,
     }),
+    context({
+      entryPoints: [path.join(rootDir, 'electron/preview-worker.ts')],
+      outfile: path.join(rootDir, 'dist-electron/preview-worker.cjs'),
+      bundle: true,
+      platform: 'node',
+      format: 'cjs',
+      target: 'node22',
+      external: ['electron'],
+      sourcemap: true,
+    }),
   ]);
 
-  await Promise.all([mainCtx.rebuild(), preloadCtx.rebuild()]);
-  await Promise.all([mainCtx.watch(), preloadCtx.watch()]);
+  await Promise.all([mainCtx.rebuild(), preloadCtx.rebuild(), workerCtx.rebuild()]);
+  await Promise.all([mainCtx.watch(), preloadCtx.watch(), workerCtx.watch()]);
 
   const env = { ...process.env, VITE_DEV_SERVER_URL: devUrl };
   delete env.ELECTRON_RUN_AS_NODE;
@@ -56,7 +66,12 @@ async function startDev() {
   });
 
   const cleanup = async () => {
-    await Promise.all([mainCtx.dispose(), preloadCtx.dispose(), server.close()]);
+    await Promise.all([
+      mainCtx.dispose(),
+      preloadCtx.dispose(),
+      workerCtx.dispose(),
+      server.close(),
+    ]);
   };
 
   child.on('exit', async (code) => {

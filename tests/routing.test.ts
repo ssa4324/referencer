@@ -1836,4 +1836,56 @@ describe('smart auto-routing & deck reordering', () => {
     expect(scopedSug.f_sel.suggestedOrig).toBe('HDFC');
     expect(scopedSug.f_other.suggestedOrig).toBe('Statements-HDFC-Apr26');
   });
+
+  it('fixes erratic mixed-case words cleanly and handles glued, range, and dot periods in Smart Name', () => {
+    expect(
+      buildSuggestedFileStem({
+        originalName: 'naMti-dRaft-fy 25-26',
+        ext: '.pdf',
+        pathNames: ['Tax', 'GST'],
+        nodeName: 'GST',
+        confidence: 'high',
+      })?.suggestedOrig
+    ).toBe('GST-Namti-Draft-FY25-26');
+
+    expect(
+      buildSuggestedFileStem({
+        originalName: 'naMti-reTurn-fy 25-26',
+        ext: '.pdf',
+        pathNames: ['Tax', 'GST'],
+        nodeName: 'GST',
+        confidence: 'high',
+      })?.suggestedOrig
+    ).toBe('GST-Namti-FY25-26');
+
+    expect(
+      buildSuggestedFileStem({
+        originalName: 'gstr1apr26',
+        ext: '.json',
+        pathNames: ['GSTR', 'GSTR-1'],
+        nodeName: 'GSTR-1',
+        confidence: 'high',
+      })?.suggestedOrig
+    ).toBe('GSTR-1-Apr26');
+
+    expect(
+      buildSuggestedFileStem({
+        originalName: "gstr1 apr'26 to mar'26",
+        ext: '.pdf',
+        pathNames: ['GSTR', 'GSTR-1'],
+        nodeName: 'GSTR-1',
+        confidence: 'high',
+      })?.suggestedOrig
+    ).toBe('GSTR-1-Apr-Mar26');
+
+    expect(
+      buildSuggestedFileStem({
+        originalName: 'gstr1-30.12.2025',
+        ext: '.pdf',
+        pathNames: ['GSTR', 'GSTR-1'],
+        nodeName: 'GSTR-1',
+        confidence: 'high',
+      })?.suggestedOrig
+    ).toBe('GSTR-1-Dec25');
+  });
 });

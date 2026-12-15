@@ -1,6 +1,6 @@
 {
   "name": "referencer",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "description": "Hierarchical decimal-indexed file classification and pattern renaming desktop application",
   "author": "Referencer",
@@ -75,6 +75,7 @@
     "jszip": "^3.10.2",
     "lucide-react": "^0.511.0",
     "mammoth": "^1.13.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "xlsx": "^0.18.5"

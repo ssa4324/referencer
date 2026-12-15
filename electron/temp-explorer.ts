@@ -45,8 +45,51 @@ import {
   updateDraftState,
 } from './store';
 
+const SCOPED_WINDOWS_RESERVED = new Set([
+  'CON',
+  'PRN',
+  'AUX',
+  'NUL',
+  'COM1',
+  'COM2',
+  'COM3',
+  'COM4',
+  'COM5',
+  'COM6',
+  'COM7',
+  'COM8',
+  'COM9',
+  'LPT1',
+  'LPT2',
+  'LPT3',
+  'LPT4',
+  'LPT5',
+  'LPT6',
+  'LPT7',
+  'LPT8',
+  'LPT9',
+]);
+
+function assertSafeRelativeSegments(cleanRel: string, rawRel: string): void {
+  if (!cleanRel) return;
+  for (const seg of cleanRel.split('/')) {
+    if (!seg || seg === '.' || seg === '..') {
+      throw new Error(`Invalid relative path segment in "${rawRel}".`);
+    }
+    if (/[<>:"\\|?*\x00-\x1f]/.test(seg) || /[. ]$/.test(seg)) {
+      throw new Error(`Unsafe filename characters in "${rawRel}".`);
+    }
+    const dotIdx = seg.indexOf('.');
+    const baseUpper = (dotIdx === -1 ? seg : seg.slice(0, dotIdx)).toUpperCase();
+    if (SCOPED_WINDOWS_RESERVED.has(baseUpper)) {
+      throw new Error(`Reserved Windows device name in "${rawRel}".`);
+    }
+  }
+}
+
 function resolveScopedPath(baseDir: string, relPath: string): string {
   const cleanRel = normalizeRel(relPath);
+  assertSafeRelativeSegments(cleanRel, relPath);
   const resolvedBase = path.resolve(baseDir);
   const resolvedTarget = cleanRel
     ? path.resolve(resolvedBase, ...cleanRel.split('/'))
@@ -112,6 +155,7 @@ export async function listFinalizedDirectory(
   if (!(await pathExists(finalDir))) {
     return [];
   }
+  await assertRealPathInside(workspace.rootPath, finalBase);
   const realBase = await resolveRealWithAncestor(finalBase);
   const realDir = await resolveRealWithAncestor(finalDir);
   if (isRelOutside(path.relative(realBase, realDir))) {
@@ -172,6 +216,7 @@ export async function collectFinalizedSubtree(
   if (!(await pathExists(rootAbs))) {
     return { dirs: [], files: [] };
   }
+  await assertRealPathInside(workspace.rootPath, finalBase);
   const realBase = await resolveRealWithAncestor(finalBase);
   const realRoot = await resolveRealWithAncestor(rootAbs);
   if (isRelOutside(path.relative(realBase, realRoot))) {
@@ -255,6 +300,9 @@ export async function resolveOpenableItemAbs(
     const baseName = requireBaseFolderName(workspace);
     const finalBase = getFinalBaseDir(workspace.rootPath, baseName);
     const scoped = resolveScopedPath(finalBase, relPath);
+    if (await pathExists(finalBase)) {
+      await assertRealPathInside(workspace.rootPath, finalBase);
+    }
     if (await pathExists(scoped)) {
       await assertRealPathInside(finalBase, scoped);
     }
@@ -390,10 +438,25 @@ export async function finalizeVirtualDraftToBase(
       throw dirErr;
     }
 
-    // Track source occurrences so duplicated virtual copies don't delete source before all copies write
+    // Track source occurrences by canonical path so duplicated/aliased virtual copies
+    // don't unlink a source before all copies have been written.
+    const sourceKeyByFile = new Map<(typeof files)[number], string>();
     const sourceTotalCount = new Map<string, number>();
+    await mapWithConcurrency(files, 16, async (file) => {
+      let canonical = path.resolve(file.sourcePath);
+      if (file.sourcePath && !isUncPath(file.sourcePath)) {
+        const linkTarget = await fs.readlink(file.sourcePath).catch(() => null);
+        if (!linkTarget || !isUncPath(linkTarget)) {
+          const real = await fs.realpath(file.sourcePath).catch(() => null);
+          if (real && !isUncPath(real)) {
+            canonical = real;
+          }
+        }
+      }
+      sourceKeyByFile.set(file, toFsKey(canonical));
+    });
     for (const file of files) {
-      const key = toFsKey(file.sourcePath);
+      const key = sourceKeyByFile.get(file) ?? toFsKey(file.sourcePath);
       sourceTotalCount.set(key, (sourceTotalCount.get(key) ?? 0) + 1);
     }
     const sourceSeenCount = new Map<string, number>();
@@ -411,7 +474,7 @@ export async function finalizeVirtualDraftToBase(
         currentFile: file.relPath,
       });
 
-      const key = toFsKey(file.sourcePath);
+      const key = sourceKeyByFile.get(file) ?? toFsKey(file.sourcePath);
       const seen = (sourceSeenCount.get(key) ?? 0) + 1;
       sourceSeenCount.set(key, seen);
       const total = sourceTotalCount.get(key) ?? 1;
@@ -494,17 +557,25 @@ export async function finalizeVirtualDraftToBase(
       .catch(() => {});
 
     if (skipped.length === 0) {
-      await updateDraftState(workspace.rootPath, (curDraft) => ({
-        ...createEmptyVirtualDraft(),
-        ...(curDraft.deckFiles?.length ? { deckFiles: curDraft.deckFiles } : {}),
-      }));
+      await updateDraftState(
+        workspace.rootPath,
+        (curDraft) => ({
+          ...createEmptyVirtualDraft(),
+          ...(curDraft.deckFiles?.length ? { deckFiles: curDraft.deckFiles } : {}),
+        }),
+        workspace.activeBaseId
+      );
     } else if (executedRelLower.size > 0) {
-      await updateDraftState(workspace.rootPath, (curDraft) => ({
-        ...curDraft,
-        files: curDraft.files.filter(
-          (df) => !executedRelLower.has(normalizeRel(df.relPath).toLowerCase())
-        ),
-      }));
+      await updateDraftState(
+        workspace.rootPath,
+        (curDraft) => ({
+          ...curDraft,
+          files: curDraft.files.filter(
+            (df) => !executedRelLower.has(normalizeRel(df.relPath).toLowerCase())
+          ),
+        }),
+        workspace.activeBaseId
+      );
     }
 
     if (executedItems.length === 0 && createdDirs.length === 0) {
@@ -526,7 +597,7 @@ export async function finalizeVirtualDraftToBase(
       reverted: false,
     };
 
-    await appendHistoryBatch(workspace.rootPath, batch);
+    await appendHistoryBatch(workspace.rootPath, batch, workspace.activeBaseId);
     return { batch, skipped };
   } finally {
     releaseLock();
@@ -666,21 +737,67 @@ function getOfficePreviewWorker(): Worker | null {
   }
 }
 
+const OFFICE_PREVIEW_WORKER_TIMEOUT_MS = 15_000;
+
+function terminateOfficeWorker(worker: Worker, reason: Error): void {
+  if (officeWorker === worker) {
+    officeWorker = null;
+  }
+  for (const [id, pending] of officeWorkerPending.entries()) {
+    officeWorkerPending.delete(id);
+    pending.reject(reason);
+  }
+  void worker.terminate().catch(() => {});
+}
+
 async function runOfficePreview(
   absPath: string,
   ext: string,
   detailMode: PreviewDetailMode
 ): Promise<ExplorerPreviewResult> {
-  const worker = getOfficePreviewWorker();
-  if (worker) {
+  const workerPath = resolvePreviewWorkerPath();
+  if (workerPath) {
+    const worker = getOfficePreviewWorker();
+    if (!worker) {
+      return {
+        kind: 'unsupported',
+        ext,
+        sizeBytes: 0,
+        reason: 'Isolated Office preview worker could not be started.',
+      };
+    }
     try {
       return await new Promise<ExplorerPreviewResult>((resolve, reject) => {
         const id = ++officeWorkerSeq;
-        officeWorkerPending.set(id, { resolve, reject });
+        const timer = setTimeout(() => {
+          if (!officeWorkerPending.delete(id)) return;
+          const timeoutErr = new Error('Preview parsing timed out.');
+          terminateOfficeWorker(worker, timeoutErr);
+          reject(timeoutErr);
+        }, OFFICE_PREVIEW_WORKER_TIMEOUT_MS);
+        officeWorkerPending.set(id, {
+          resolve: (res) => {
+            clearTimeout(timer);
+            resolve(res);
+          },
+          reject: (err) => {
+            clearTimeout(timer);
+            reject(err);
+          },
+        });
         worker.postMessage({ id, absPath, ext, detailMode });
       });
-    } catch {
-      // Fall back to direct in-process parsing if worker terminates unexpectedly
+    } catch (err) {
+      // Never fall back to in-process parsing if the isolated worker failed or timed out
+      return {
+        kind: 'unsupported',
+        ext,
+        sizeBytes: 0,
+        reason:
+          err instanceof Error && err.message
+            ? `Could not safely preview this Office document (${err.message}).`
+            : 'Could not safely preview this Office document.',
+      };
     }
   }
 
@@ -717,9 +834,14 @@ export async function readExplorerItemPreview(
   relPath: string,
   origin: 'draft' | 'finalized',
   sourcePath?: string,
-  registerPdfPreview?: (absPath: string) => string,
+  registerPdfPreview?: (absPath: string, sizeBytes?: number, mtimeMs?: number) => string,
   detailMode: PreviewDetailMode = 'focused',
-  registerMediaPreview?: (absPath: string, mimeType: string) => string
+  registerMediaPreview?: (
+    absPath: string,
+    mimeType: string,
+    sizeBytes?: number,
+    mtimeMs?: number
+  ) => string
 ): Promise<ExplorerPreviewResult> {
   const absPath = await resolveOpenableItemAbs(workspace, relPath, origin, sourcePath);
   const stat = await fs.stat(absPath);
@@ -747,7 +869,7 @@ export async function readExplorerItemPreview(
       return {
         kind: 'image',
         mimeType: imageMime,
-        previewUrl: registerMediaPreview(absPath, imageMime),
+        previewUrl: registerMediaPreview(absPath, imageMime, stat.size, stat.mtimeMs),
       };
     }
     const buf = await fs.readFile(absPath);
@@ -770,7 +892,7 @@ export async function readExplorerItemPreview(
     if (registerPdfPreview) {
       return {
         kind: 'pdf',
-        previewUrl: registerPdfPreview(absPath),
+        previewUrl: registerPdfPreview(absPath, stat.size, stat.mtimeMs),
       };
     }
     const buf = await fs.readFile(absPath);
@@ -922,7 +1044,7 @@ export async function findDuplicateDraftFiles(
     isDraft: boolean;
   };
 
-  const liveDraftCandidates = await mapWithConcurrency(draftFiles, 12, async (f) => {
+  const liveDraftCandidates = await mapWithConcurrency(draftFiles, 6, async (f) => {
     const stat = await fs.stat(f.sourcePath).catch(() => null);
     return {
       key: normalizeRel(f.relPath).toLowerCase(),

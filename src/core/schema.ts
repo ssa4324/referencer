@@ -1,4 +1,10 @@
+import {
+  formatOriginalFileName,
+  MINOR_TITLE_CONNECTORS,
+  NON_ACRONYM_CONSONANT_WORDS,
+} from './origFormat';
 import { formatDateYMD, formatSequence, sanitizeWindowsName } from './pattern';
+import { extractPeriodForSchema, MONTH_INDEX_BY_NAME } from './period';
 import type {
   ClassNode,
   SchemaBlock,
@@ -190,6 +196,62 @@ interface RenderContext {
   seq?: number;
   orig?: string;
   mtimeMs?: number;
+  learnedAcronyms?: ReadonlySet<string>;
+}
+
+const IGNORED_LEARNED_ACRONYM_WORDS = new Set([
+  'all',
+  'any',
+  'copy',
+  'csv',
+  'data',
+  'doc',
+  'docs',
+  'file',
+  'files',
+  'folder',
+  'folders',
+  'general',
+  'is',
+  'misc',
+  'na',
+  'new',
+  'no',
+  'old',
+  'other',
+  'pdf',
+  'xlsx',
+]);
+
+function collectAcronymsFromNodePath(
+  nodePath: Array<{ name: string; fieldValues?: Record<string, string> }>
+): Set<string> {
+  const acronyms = new Set<string>();
+  const scan = (text: string) => {
+    const matches = text.match(/\b[A-Z]{2,6}\b/g);
+    if (!matches) return;
+    for (const m of matches) {
+      const low = m.toLowerCase();
+      if (
+        MONTH_INDEX_BY_NAME[low] ||
+        MINOR_TITLE_CONNECTORS.has(low) ||
+        NON_ACRONYM_CONSONANT_WORDS.has(low) ||
+        IGNORED_LEARNED_ACRONYM_WORDS.has(low)
+      ) {
+        continue;
+      }
+      acronyms.add(low);
+    }
+  };
+  for (const node of nodePath) {
+    if (node.name) scan(node.name);
+    if (node.fieldValues) {
+      for (const val of Object.values(node.fieldValues)) {
+        if (val) scan(val);
+      }
+    }
+  }
+  return acronyms;
 }
 
 const SEPARATOR_ONLY_RE = /^[._\-\s]+$/;
@@ -220,6 +282,7 @@ export function renderBlocks(blocks: SchemaBlock[], ctx: RenderContext): string 
   const tokens: Token[] = [];
   let sawFirstField = false;
   const hasExplicitSeq = blocks.some((b) => b.kind === 'seq');
+  const hasPeriodBlock = blocks.some((b) => b.kind === 'period');
   const sep = ctx.separator ?? '.';
 
   for (const block of blocks) {
@@ -240,9 +303,36 @@ export function renderBlocks(blocks: SchemaBlock[], ctx: RenderContext): string 
         tokens.push({ kind: 'val', text: formatSequence(ctx.seq ?? 1, block.padding) });
         break;
       case 'orig':
-        if (ctx.orig) tokens.push({ kind: 'val', text: ctx.orig });
-        else tokens.push({ kind: 'omitted' });
+        if (ctx.orig) {
+          const formattedOrig = formatOriginalFileName(ctx.orig, {
+            format: block.format,
+            separator: block.separator,
+            periodStyle: block.periodStyle,
+            stripPeriod: hasPeriodBlock,
+            learnedAcronyms: ctx.learnedAcronyms,
+          });
+          if (formattedOrig) tokens.push({ kind: 'val', text: formattedOrig });
+          else tokens.push({ kind: 'omitted' });
+        } else {
+          tokens.push({ kind: 'omitted' });
+        }
         break;
+      case 'period': {
+        if (ctx.orig) {
+          const extracted = extractPeriodForSchema(
+            ctx.orig,
+            block.style ?? 'dash'
+          );
+          if (extracted?.period) {
+            tokens.push({ kind: 'val', text: extracted.period });
+          } else {
+            tokens.push({ kind: 'omitted' });
+          }
+        } else {
+          tokens.push({ kind: 'omitted' });
+        }
+        break;
+      }
       case 'date':
         tokens.push({ kind: 'val', text: formatDateYMD(ctx.mtimeMs ?? Date.now()) });
         break;
@@ -379,6 +469,7 @@ export function renderFileNameFromSchema(
   }
   const blocks = effectiveFileBlocks ?? schema?.fileBlocks ?? [];
 
+  const learnedAcronyms = collectAcronymsFromNodePath(nodePath);
   const stem = renderBlocks(blocks, {
     code,
     separator,
@@ -387,6 +478,7 @@ export function renderFileNameFromSchema(
     seq,
     orig: staged.originalName,
     mtimeMs: staged.mtimeMs,
+    learnedAcronyms,
   });
 
   const cleanStem = stem.replace(/^[._\-\s]+|[._\-\s]+$/g, '');
@@ -406,7 +498,8 @@ export interface SchemaPreviewItem {
 
 export function renderSchemaPreviewTree(
   schema: SchemaTemplate,
-  separator = '.'
+  separator = '.',
+  sampleOrig = 'example_file'
 ): { folders: SchemaPreviewItem[]; sampleFileName: string } {
   const folders: SchemaPreviewItem[] = [];
   const fakePath: Array<{ name: string; fieldValues: Record<string, string> }> = [];
@@ -447,14 +540,16 @@ export function renderSchemaPreviewTree(
   }
 
   const fileCode = codeParts.join(separator) || '1';
+  const learnedAcronyms = collectAcronymsFromNodePath(fakePath);
   const fileStem = renderBlocks(schema.fileBlocks, {
     code: fileCode,
     separator,
     nodePath: fakePath,
     fieldValues: schema.fileSampleValues ?? {},
     seq: 1,
-    orig: 'example_file',
+    orig: sampleOrig,
     mtimeMs: Date.now(),
+    learnedAcronyms,
   });
 
   const cleanSampleStem = fileStem.replace(/^[._\-\s]+|[._\-\s]+$/g, '');

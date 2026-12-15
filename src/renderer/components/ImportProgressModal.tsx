@@ -16,7 +16,13 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { buildTreeFolderIndex, flattenTree } from '../../core/hierarchy';
+import {
+  buildTreeFolderIndex,
+  createDefaultWorkspace,
+  findNode,
+  flattenTree,
+  getNextChildIndex,
+} from '../../core/hierarchy';
 import {
   applyImportMergePlan,
   buildImportMergePlan,
@@ -37,11 +43,21 @@ import {
   type ScannedImportTree,
   type SeparatorMismatchResolution,
 } from '../../core/importDetect';
+import { sanitizeWindowsName } from '../../core/pattern';
 import { renderBlocks } from '../../core/schema';
-import type { VirtualDraftState, WorkspaceConfig } from '../../core/types';
+import type {
+  BaseFolderProfileSummary,
+  VirtualDraftState,
+  WorkspaceConfig,
+} from '../../core/types';
+import { createEmptyVirtualDraft } from '../../core/virtualDraft';
 import { formatBytes } from './FilePreviewPanel';
 
 type ReviewTab = 'structure' | 'deck' | 'conflicts';
+type IndexPromptKind = 'none' | 'class-index';
+
+export type ImportModalLaunchMode = 'auto' | 'single-branch' | 'org-root';
+export type ImportBaseTargetMode = 'current' | 'new-base';
 
 export interface ImportProgressModalProps {
   isOpen: boolean;
@@ -50,8 +66,14 @@ export interface ImportProgressModalProps {
   virtualDraft: VirtualDraftState;
   finalizedEntriesByDir: FinalizedEntriesByDir;
   existingDeckPaths?: string[];
+  initialMode?: ImportModalLaunchMode;
+  initialBaseTarget?: ImportBaseTargetMode;
+  allowNewBaseTarget?: boolean;
   onCancel: () => void;
-  onConfirm: (result: ApplyImportMergeResult) => void;
+  onConfirm: (
+    result: ApplyImportMergeResult,
+    createNewBaseFolderName?: string
+  ) => void;
 }
 
 const PREVIEW_STATUS_STYLES: Record<
@@ -154,6 +176,59 @@ function makeUniqueImportSchemaId(workspace: WorkspaceConfig): string {
   return `schema-imported-${idx}`;
 }
 
+function buildUniqueBaseProfileName(
+  desiredRaw: string,
+  profiles?: BaseFolderProfileSummary[]
+): string {
+  let base = sanitizeWindowsName(desiredRaw, 'Imported_Vault');
+  if (base.toLowerCase() === '.referencer') {
+    base = '.referencer_Vault';
+  }
+  const taken = new Set(
+    (profiles ?? [])
+      .map((p) => p.baseFolderName?.trim().toLowerCase() ?? '')
+      .filter(Boolean)
+  );
+  if (!taken.has(base.toLowerCase())) return base;
+  let suffix = 2;
+  while (taken.has(`${base} (${suffix})`.toLowerCase())) {
+    suffix += 1;
+  }
+  return `${base} (${suffix})`;
+}
+
+function validateNewBaseProfileName(
+  raw: string,
+  profiles?: BaseFolderProfileSummary[]
+): { safeName: string | null; error: string | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { safeName: null, error: 'Please enter a Base Folder name.' };
+  }
+  if (trimmed.toLowerCase() === '.referencer') {
+    return { safeName: null, error: '".referencer" is reserved for Referencer metadata.' };
+  }
+  const sentinel = '__REF_INVALID_BASE__';
+  const safeName =
+    trimmed === sentinel ? sentinel : sanitizeWindowsName(trimmed, sentinel);
+  if (!safeName || (safeName === sentinel && trimmed !== sentinel)) {
+    return { safeName: null, error: 'Please enter a valid Base Folder name.' };
+  }
+  if (safeName.toLowerCase() === '.referencer') {
+    return { safeName: null, error: '".referencer" is reserved for Referencer metadata.' };
+  }
+  const collision = (profiles ?? []).some(
+    (p) => (p.baseFolderName?.trim().toLowerCase() ?? '') === safeName.toLowerCase()
+  );
+  if (collision) {
+    return {
+      safeName,
+      error: `Base folder "${safeName}" already exists in this workspace.`,
+    };
+  }
+  return { safeName, error: null };
+}
+
 export function ImportProgressModal({
   isOpen,
   scanned,
@@ -161,13 +236,52 @@ export function ImportProgressModal({
   virtualDraft,
   finalizedEntriesByDir,
   existingDeckPaths = [],
+  initialMode = 'org-root',
+  initialBaseTarget = 'current',
+  allowNewBaseTarget = true,
   onCancel,
   onConfirm,
 }: ImportProgressModalProps) {
+  const rootSupportsSingleBranch = Boolean(
+    scanned && parseIndexedFolderName(scanned.root.name)
+  );
+
   const [activeTab, setActiveTab] = useState<ReviewTab>('structure');
-  const [modeOverride, setModeOverride] = useState<ImportDetectMode | undefined>(undefined);
+  const [modeOverride, setModeOverride] = useState<ImportDetectMode | undefined>(() =>
+    initialMode === 'single-branch' || initialMode === 'org-root'
+      ? initialMode
+      : undefined
+  );
+  const [baseTargetMode, setBaseTargetMode] = useState<ImportBaseTargetMode>(() =>
+    initialBaseTarget === 'new-base' && initialMode !== 'single-branch' && allowNewBaseTarget
+      ? 'new-base'
+      : 'current'
+  );
+  const [newBaseNameDraft, setNewBaseNameDraft] = useState(() =>
+    buildUniqueBaseProfileName(
+      scanned?.root.name ?? 'Imported_Vault',
+      workspace.baseProfiles
+    )
+  );
   const [rootIndexOverrideStr, setRootIndexOverrideStr] = useState('');
   const [targetParentId, setTargetParentId] = useState<string | null>(null);
+  const [classIndexPromptStr, setClassIndexPromptStr] = useState(() =>
+    String(getNextChildIndex(workspace.tree))
+  );
+  const [classIndexUserEdited, setClassIndexUserEdited] = useState(false);
+  const [promptKind, setPromptKind] = useState<IndexPromptKind>(() => {
+    if (!scanned) return 'none';
+    const effectiveInitMode: ImportDetectMode =
+      initialMode === 'single-branch' || initialMode === 'org-root'
+        ? initialMode
+        : parseIndexedFolderName(scanned.root.name)
+          ? 'single-branch'
+          : 'org-root';
+    if (effectiveInitMode === 'single-branch') {
+      return parseIndexedFolderName(scanned.root.name) ? 'none' : 'class-index';
+    }
+    return 'none';
+  });
   const [attachInferredSchema, setAttachInferredSchema] = useState(true);
   const [demotedNodeIds, setDemotedNodeIds] = useState<Set<string>>(() => new Set());
   const [demotedFileIds, setDemotedFileIds] = useState<Set<string>>(() => new Set());
@@ -187,16 +301,81 @@ export function ImportProgressModal({
     () => new Set()
   );
   const [visibleDeckLimit, setVisibleDeckLimit] = useState(100);
-  const [importSchemaId] = useState(() => makeUniqueImportSchemaId(workspace));
 
-  const rootSupportsSingleBranch = Boolean(
-    scanned && parseIndexedFolderName(scanned.root.name)
+  const effectiveTargetBaseMode: ImportBaseTargetMode =
+    allowNewBaseTarget &&
+    baseTargetMode === 'new-base' &&
+    (modeOverride ?? (rootSupportsSingleBranch ? 'single-branch' : 'org-root')) ===
+      'org-root'
+      ? 'new-base'
+      : 'current';
+
+  const planTargetWorkspace = useMemo<WorkspaceConfig>(() => {
+    if (effectiveTargetBaseMode === 'new-base') {
+      const baseDefaults = createDefaultWorkspace(workspace.rootPath);
+      return {
+        ...baseDefaults,
+        baseFolderName:
+          newBaseNameDraft.trim() || scanned?.root.name || 'Imported_Vault',
+      };
+    }
+    return workspace;
+  }, [effectiveTargetBaseMode, workspace, newBaseNameDraft, scanned?.root.name]);
+
+  const planTargetDraft = useMemo<VirtualDraftState>(
+    () =>
+      effectiveTargetBaseMode === 'new-base'
+        ? createEmptyVirtualDraft()
+        : virtualDraft,
+    [effectiveTargetBaseMode, virtualDraft]
   );
+
+  const planFinalizedEntries = useMemo<FinalizedEntriesByDir>(
+    () => (effectiveTargetBaseMode === 'new-base' ? {} : finalizedEntriesByDir),
+    [effectiveTargetBaseMode, finalizedEntriesByDir]
+  );
+
+  const planExistingDeckPaths = useMemo(
+    () => (effectiveTargetBaseMode === 'new-base' ? [] : existingDeckPaths),
+    [effectiveTargetBaseMode, existingDeckPaths]
+  );
+
+  const importSchemaId = useMemo(
+    () => makeUniqueImportSchemaId(planTargetWorkspace),
+    [planTargetWorkspace]
+  );
+
+  const effectiveTargetParentId =
+    effectiveTargetBaseMode === 'new-base' ? null : targetParentId;
+
+  const destinationSiblingIndices = useMemo(() => {
+    const siblings =
+      effectiveTargetParentId === null
+        ? planTargetWorkspace.tree
+        : findNode(planTargetWorkspace.tree, effectiveTargetParentId)?.children ?? [];
+    return siblings.map((n) => n.index);
+  }, [planTargetWorkspace.tree, effectiveTargetParentId]);
+
+  const suggestedNextClassIndex = useMemo(() => {
+    if (destinationSiblingIndices.length === 0) return 1;
+    return Math.max(...destinationSiblingIndices) + 1;
+  }, [destinationSiblingIndices]);
+
+  useEffect(() => {
+    if (!classIndexUserEdited && promptKind === 'class-index') {
+      setClassIndexPromptStr(String(suggestedNextClassIndex));
+    }
+  }, [classIndexUserEdited, promptKind, suggestedNextClassIndex]);
 
   useEffect(() => {
     setClassResolutions({});
     setFileResolutions({});
-  }, [targetParentId, modeOverride, rootIndexOverrideStr]);
+  }, [
+    effectiveTargetParentId,
+    modeOverride,
+    rootIndexOverrideStr,
+    effectiveTargetBaseMode,
+  ]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -211,13 +390,30 @@ export function ImportProgressModal({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [isOpen, onCancel]);
 
+  const activeModeGuess: ImportDetectMode =
+    modeOverride ?? (rootSupportsSingleBranch ? 'single-branch' : 'org-root');
+
+  const parsedRootOverride = useMemo(() => {
+    if (activeModeGuess !== 'single-branch') return undefined;
+    const trimmed = rootIndexOverrideStr.trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) return undefined;
+    const n = Number.parseInt(trimmed, 10);
+    return Number.isFinite(n) && n >= 0 ? n : undefined;
+  }, [activeModeGuess, rootIndexOverrideStr]);
+
   const baselineDetection = useMemo(() => {
     if (!scanned) return null;
     return detectImportProgress(scanned, {
       modeOverride,
+      rootIndexOverride: parsedRootOverride,
       schemaId: importSchemaId,
     });
-  }, [scanned, modeOverride, importSchemaId]);
+  }, [
+    scanned,
+    modeOverride,
+    parsedRootOverride,
+    importSchemaId,
+  ]);
 
   const baselineNodeById = useMemo(() => {
     const map = new Map<string, DetectedClassNode>();
@@ -226,19 +422,10 @@ export function ImportProgressModal({
     return map;
   }, [baselineDetection]);
 
-  const parsedRootOverride = useMemo(() => {
-    const trimmed = rootIndexOverrideStr.trim();
-    if (!trimmed) return undefined;
-    if (!/^\d+$/.test(trimmed)) return undefined;
-    const n = Number.parseInt(trimmed, 10);
-    return Number.isFinite(n) && n >= 0 ? n : undefined;
-  }, [rootIndexOverrideStr]);
-
   const detection = useMemo(() => {
     if (!scanned) return null;
     if (
-      parsedRootOverride === undefined &&
-      targetParentId === null &&
+      effectiveTargetParentId === null &&
       demotedNodeIds.size === 0 &&
       demotedFileIds.size === 0 &&
       promotedFileIds.size === 0
@@ -247,7 +434,7 @@ export function ImportProgressModal({
     }
     return detectImportProgress(scanned, {
       rootIndexOverride: parsedRootOverride,
-      targetParentId,
+      targetParentId: effectiveTargetParentId,
       demotedNodeIds,
       demotedFileIds,
       promotedFileIds,
@@ -258,7 +445,7 @@ export function ImportProgressModal({
     scanned,
     baselineDetection,
     parsedRootOverride,
-    targetParentId,
+    effectiveTargetParentId,
     demotedNodeIds,
     demotedFileIds,
     promotedFileIds,
@@ -270,11 +457,11 @@ export function ImportProgressModal({
     if (!detection) return null;
     return buildImportMergePlan(
       detection,
-      workspace,
-      virtualDraft,
-      finalizedEntriesByDir,
+      planTargetWorkspace,
+      planTargetDraft,
+      planFinalizedEntries,
       {
-        targetParentId,
+        targetParentId: effectiveTargetParentId,
         attachInferredSchema,
         separatorResolution,
         resolutions: {
@@ -286,10 +473,10 @@ export function ImportProgressModal({
     );
   }, [
     detection,
-    workspace,
-    virtualDraft,
-    finalizedEntriesByDir,
-    targetParentId,
+    planTargetWorkspace,
+    planTargetDraft,
+    planFinalizedEntries,
+    effectiveTargetParentId,
     attachInferredSchema,
     separatorResolution,
     classResolutions,
@@ -297,13 +484,13 @@ export function ImportProgressModal({
   ]);
 
   const parentOptions = useMemo(
-    () => flattenTree(workspace.tree, workspace.codeSeparator),
-    [workspace.tree, workspace.codeSeparator]
+    () => flattenTree(planTargetWorkspace.tree, planTargetWorkspace.codeSeparator),
+    [planTargetWorkspace.tree, planTargetWorkspace.codeSeparator]
   );
 
   const folderEntryByNodeId = useMemo(
-    () => new Map(buildTreeFolderIndex(workspace).map((e) => [e.node.id, e])),
-    [workspace]
+    () => new Map(buildTreeFolderIndex(planTargetWorkspace).map((e) => [e.node.id, e])),
+    [planTargetWorkspace]
   );
 
   const referencedByNodeId = useMemo(() => {
@@ -325,12 +512,20 @@ export function ImportProgressModal({
     [plan]
   );
 
+  const newBaseNameCheck = useMemo(
+    () =>
+      effectiveTargetBaseMode === 'new-base'
+        ? validateNewBaseProfileName(newBaseNameDraft, workspace.baseProfiles)
+        : { safeName: null, error: null },
+    [effectiveTargetBaseMode, newBaseNameDraft, workspace.baseProfiles]
+  );
+
   if (!isOpen || !scanned || !detection || !plan) return null;
 
   const effectiveSep =
     plan.separatorMismatch?.resolution === 'switch-workspace'
       ? plan.separatorMismatch.importedSeparator
-      : workspace.codeSeparator;
+      : planTargetWorkspace.codeSeparator;
 
   const sampleCode = findFirstLeafCode(detection.rootNodes, effectiveSep);
   const sampleFileStem = renderBlocks(detection.inferredSchema.fileBlocks, {
@@ -346,7 +541,31 @@ export function ImportProgressModal({
   const totalConflicts = plan.classConflicts.length + plan.fileConflicts.length;
   const isEmptyImport =
     detection.stats.classCount === 0 && detection.stats.deckFileCount === 0;
-  const canConfirm = plan.unresolvedConflictCount === 0 && !isEmptyImport;
+  const hasNewBaseNameError =
+    effectiveTargetBaseMode === 'new-base' &&
+    (!newBaseNameCheck.safeName || Boolean(newBaseNameCheck.error));
+  const hasInvalidRootOverrideInput =
+    detection.mode === 'single-branch' &&
+    rootIndexOverrideStr.trim() !== '' &&
+    parsedRootOverride === undefined;
+  const needsClassIndexAssignment =
+    detection.mode === 'single-branch' &&
+    !rootSupportsSingleBranch &&
+    parsedRootOverride === undefined;
+  const orphanMultiSegmentSubtree = detection.untrustedSubtrees.find(
+    (u) => u.reason === 'orphan-multi-segment-root'
+  );
+  const looksLikeNonRootInOrgMode =
+    promptKind === 'none' &&
+    detection.mode === 'org-root' &&
+    (rootSupportsSingleBranch || Boolean(orphanMultiSegmentSubtree));
+  const canConfirm =
+    promptKind === 'none' &&
+    !hasInvalidRootOverrideInput &&
+    !needsClassIndexAssignment &&
+    !hasNewBaseNameError &&
+    plan.unresolvedConflictCount === 0 &&
+    !isEmptyImport;
 
   const toggleCollapsePreview = (previewId: string) => {
     setCollapsedPreviewIds((prev) => {
@@ -433,12 +652,51 @@ export function ImportProgressModal({
         fileResolutions,
         separatorResolution,
       },
-      workspace,
-      virtualDraft,
-      finalizedEntriesByDir,
-      existingDeckPaths
+      planTargetWorkspace,
+      planTargetDraft,
+      planFinalizedEntries,
+      planExistingDeckPaths
     );
-    onConfirm(result);
+    const createdBaseName =
+      effectiveTargetBaseMode === 'new-base' ? newBaseNameCheck.safeName ?? undefined : undefined;
+    onConfirm(result, createdBaseName);
+  };
+
+  const handleModeSelectChange = (nextVal: string) => {
+    const nextMode = nextVal ? (nextVal as ImportDetectMode) : undefined;
+    setModeOverride(nextMode);
+    const resolvedNext: ImportDetectMode =
+      nextMode ?? (rootSupportsSingleBranch ? 'single-branch' : 'org-root');
+    if (resolvedNext === 'single-branch') {
+      setBaseTargetMode('current');
+      if (!rootSupportsSingleBranch && !rootIndexOverrideStr.trim()) {
+        setClassIndexUserEdited(false);
+        setClassIndexPromptStr(String(suggestedNextClassIndex));
+        setPromptKind('class-index');
+      } else {
+        setPromptKind('none');
+      }
+    } else {
+      setRootIndexOverrideStr('');
+      setPromptKind('none');
+    }
+  };
+
+  const parsedClassPromptInt =
+    /^\d+$/.test(classIndexPromptStr.trim())
+      ? Number.parseInt(classIndexPromptStr.trim(), 10)
+      : NaN;
+  const isClassPromptIndexValid =
+    Number.isFinite(parsedClassPromptInt) && parsedClassPromptInt >= 0;
+  const classPromptCollides =
+    isClassPromptIndexValid && destinationSiblingIndices.includes(parsedClassPromptInt);
+
+  const handleApplyClassIndexPrompt = () => {
+    if (!isClassPromptIndexValid) return;
+    setModeOverride('single-branch');
+    setBaseTargetMode('current');
+    setRootIndexOverrideStr(String(parsedClassPromptInt));
+    setPromptKind('none');
   };
 
   const renderPreviewNodes = (
@@ -624,10 +882,16 @@ export function ImportProgressModal({
             <div className="flex items-center gap-2">
               <FolderInput className="h-4 w-4 shrink-0 text-indigo-400" />
               <h2 className="text-sm font-semibold text-slate-100">
-                Import Existing Folder Progress
+                {effectiveTargetBaseMode === 'new-base'
+                  ? 'Import Folder as New Base Folder'
+                  : detection.mode === 'single-branch'
+                    ? 'Import Folder as Class'
+                    : 'Merge into Base Folder'}
               </h2>
               <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                {detection.mode === 'single-branch' ? 'Single Branch' : 'Organization Root'}
+                {detection.mode === 'single-branch'
+                  ? 'Class Folder'
+                  : 'Base Folder (Org Root)'}
               </span>
             </div>
             <p
@@ -736,35 +1000,107 @@ export function ImportProgressModal({
               </span>
               <select
                 value={modeOverride ?? ''}
-                onChange={(e) =>
-                  setModeOverride(
-                    e.target.value ? (e.target.value as ImportDetectMode) : undefined
-                  )
-                }
+                onChange={(e) => handleModeSelectChange(e.target.value)}
                 className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
               >
-                <option value="">Auto ({detection.mode === 'org-root' ? 'Org Root' : 'Single Branch'})</option>
-                <option value="single-branch" disabled={!rootSupportsSingleBranch}>
-                  Single Branch{!rootSupportsSingleBranch ? ' (requires numbered root)' : ''}
+                {modeOverride === undefined && (
+                  <option value="">
+                    Auto ({rootSupportsSingleBranch ? 'Class Folder' : 'Base Folder'})
+                  </option>
+                )}
+                <option value="single-branch">Import Folder as Class</option>
+                <option value="org-root">
+                  {effectiveTargetBaseMode === 'new-base'
+                    ? 'Import as Base Folder'
+                    : 'Merge Base Folder'}
                 </option>
-                <option value="org-root">Org Root</option>
               </select>
             </label>
 
             {detection.mode === 'single-branch' && (
-              <label className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <label className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-slate-300">
+                    Class Index:
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    value={rootIndexOverrideStr}
+                    onChange={(e) => setRootIndexOverrideStr(e.target.value)}
+                    placeholder={String(detection.rootNodes[0]?.index ?? suggestedNextClassIndex)}
+                    className={`w-16 rounded border bg-slate-950 px-2 py-1 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none ${
+                      hasInvalidRootOverrideInput
+                        ? 'border-rose-500/70 focus:border-rose-400'
+                        : 'border-slate-700 focus:border-indigo-500'
+                    }`}
+                  />
+                </label>
+                {hasInvalidRootOverrideInput && (
+                  <span className="text-[10px] text-rose-300">
+                    Enter integer &ge; 0
+                  </span>
+                )}
+                {!rootSupportsSingleBranch && promptKind === 'none' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setClassIndexPromptStr(
+                        rootIndexOverrideStr.trim() || String(suggestedNextClassIndex)
+                      );
+                      setPromptKind('class-index');
+                    }}
+                    className="rounded border border-indigo-500/40 bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25"
+                  >
+                    Prompt Index...
+                  </button>
+                )}
+              </div>
+            )}
+
+            {detection.mode === 'org-root' && allowNewBaseTarget && (
+              <div className="flex flex-wrap items-center gap-2 rounded-md border border-slate-800 bg-slate-950/60 px-2.5 py-1">
                 <span className="text-[11px] font-medium text-slate-300">
-                  Root Index:
+                  Target:
                 </span>
-                <input
-                  type="number"
-                  min={0}
-                  value={rootIndexOverrideStr}
-                  onChange={(e) => setRootIndexOverrideStr(e.target.value)}
-                  placeholder={String(detection.rootNodes[0]?.index ?? 1)}
-                  className="w-16 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
-                />
-              </label>
+                <div className="flex rounded border border-slate-700 bg-slate-900 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setBaseTargetMode('current')}
+                    className={`rounded px-2 py-0.5 transition ${
+                      effectiveTargetBaseMode === 'current'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    Current Base ({workspace.baseFolderName || 'Vault'})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBaseTargetMode('new-base')}
+                    className={`rounded px-2 py-0.5 transition ${
+                      effectiveTargetBaseMode === 'new-base'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    New Base Profile
+                  </button>
+                </div>
+                {effectiveTargetBaseMode === 'new-base' && (
+                  <input
+                    type="text"
+                    value={newBaseNameDraft}
+                    onChange={(e) => setNewBaseNameDraft(e.target.value)}
+                    placeholder="New Base Folder name"
+                    className={`w-44 rounded border bg-slate-950 px-2 py-0.5 font-mono text-[11px] text-slate-100 focus:outline-none ${
+                      hasNewBaseNameError
+                        ? 'border-rose-500/70 focus:border-rose-400'
+                        : 'border-slate-700 focus:border-indigo-500'
+                    }`}
+                  />
+                )}
+              </div>
             )}
 
             <label className="flex items-center gap-1.5">
@@ -772,9 +1108,10 @@ export function ImportProgressModal({
                 Target Parent:
               </span>
               <select
-                value={targetParentId ?? ''}
+                disabled={effectiveTargetBaseMode === 'new-base'}
+                value={effectiveTargetParentId ?? ''}
                 onChange={(e) => setTargetParentId(e.target.value || null)}
-                className="max-w-xs rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                className="max-w-xs rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none disabled:opacity-45"
               >
                 <option value="">Top-level (Root)</option>
                 {parentOptions.map((item) => (
@@ -804,6 +1141,51 @@ export function ImportProgressModal({
               </span>
             </label>
           </div>
+
+          {looksLikeNonRootInOrgMode && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+              <span className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span>
+                  {rootSupportsSingleBranch ? (
+                    <>
+                      <strong className="font-mono text-amber-100">
+                        {scanned.root.name}
+                      </strong>{' '}
+                      looks like an indexed Class Folder rather than a Base Folder root. In Base Folder mode, Referencer looks inside the folder for top-level classes (<code className="rounded bg-black/30 px-1 font-mono">1. Name</code>), so{' '}
+                      <span className="font-mono">{scanned.root.name}</span> itself isn&apos;t added as a class and multi-segment subfolders are swept to the File Deck.
+                    </>
+                  ) : (
+                    <>
+                      <strong className="font-mono text-amber-100">
+                        {scanned.root.name}
+                      </strong>{' '}
+                      contains multi-segment subfolders (e.g.{' '}
+                      <code className="rounded bg-black/30 px-1 font-mono">
+                        {orphanMultiSegmentSubtree?.name}
+                      </code>
+                      ) instead of top-level class folders (<code className="rounded bg-black/30 px-1 font-mono">1. Name</code>). It looks like a nested subfolder rather than a Base Folder root.
+                    </>
+                  )}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => handleModeSelectChange('single-branch')}
+                className="shrink-0 rounded border border-amber-400/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-500/30"
+              >
+                {effectiveTargetBaseMode === 'new-base'
+                  ? 'Switch to Import Folder as Class (Current Base)'
+                  : 'Switch to Import Folder as Class'}
+              </button>
+            </div>
+          )}
+
+          {hasNewBaseNameError && newBaseNameCheck.error && (
+            <div className="rounded-md border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-200">
+              {newBaseNameCheck.error}
+            </div>
+          )}
 
           {plan.separatorMismatch && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
@@ -847,8 +1229,87 @@ export function ImportProgressModal({
           )}
         </div>
 
-        {/* Tabs */}
-        <div className="flex items-center gap-1 border-b border-slate-800 bg-slate-950 px-5 pt-2">
+        {promptKind === 'class-index' ? (
+          <div className="min-h-0 flex-1 overflow-y-auto bg-slate-900/30 p-5">
+            <div className="mx-auto max-w-xl rounded-xl border border-indigo-500/35 bg-slate-950/90 p-5 shadow-xl">
+              <div className="flex items-start gap-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-indigo-500/30 bg-indigo-600/20 text-indigo-300">
+                  <Folder className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-100">
+                    Assign Index Number for Class Folder
+                  </h3>
+                  <p className="mt-1 text-xs text-slate-400">
+                    <span className="font-mono text-slate-200">{scanned.root.name}</span> does not have a leading index number yet. Enter an index number to add this folder to the Class Tree. Subfolders and files inside it still follow the standard rules.
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    Index Number
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    autoFocus
+                    value={classIndexPromptStr}
+                    onChange={(e) => {
+                      setClassIndexUserEdited(true);
+                      setClassIndexPromptStr(e.target.value);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && isClassPromptIndexValid) {
+                        e.preventDefault();
+                        handleApplyClassIndexPrompt();
+                      }
+                    }}
+                    className="w-full rounded-md border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    Target Parent in Tree
+                  </label>
+                  <select
+                    value={targetParentId ?? ''}
+                    onChange={(e) => setTargetParentId(e.target.value || null)}
+                    className="w-full rounded-md border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                  >
+                    <option value="">Top-level (Root)</option>
+                    {parentOptions.map((item) => (
+                      <option key={item.node.id} value={item.node.id}>
+                        {'\u00A0\u00A0'.repeat(item.depth)}
+                        {item.code} {item.node.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="mt-3 rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2 font-mono text-xs text-slate-300">
+                <span className="text-slate-500">Class preview: </span>
+                <span className="text-indigo-300">
+                  {isClassPromptIndexValid
+                    ? `${parsedClassPromptInt}. ${scanned.root.name}`
+                    : 'Enter a valid number (0 or higher)'}
+                </span>
+              </div>
+
+              {classPromptCollides && (
+                <p className="mt-2.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
+                  Index {parsedClassPromptInt} already exists at this tree level — you can resolve or merge it in the preview step.
+                </p>
+              )}
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Tabs */}
+            <div className="flex items-center gap-1 border-b border-slate-800 bg-slate-950 px-5 pt-2">
           <button
             type="button"
             onClick={() => setActiveTab('structure')}
@@ -926,7 +1387,13 @@ export function ImportProgressModal({
 
               {plan.treePreview.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-400">
-                  No indexed classes detected in this folder. All valid files will be sent to the File Deck.
+                  {detection.mode === 'org-root' ? (
+                    <>
+                      No indexed top-level class folders (e.g. <code className="rounded bg-slate-900 px-1 font-mono">1. Name</code>) detected inside <span className="font-mono text-slate-200">{scanned.root.name}</span>. Unindexed subfolders and files will be swept to the File Deck.
+                    </>
+                  ) : (
+                    'No indexed classes detected in this folder. All valid files will be sent to the File Deck.'
+                  )}
                 </div>
               ) : (
                 <div className="space-y-1.5">
@@ -1268,11 +1735,21 @@ export function ImportProgressModal({
             </div>
           )}
         </div>
+          </>
+        )}
 
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 bg-slate-950 px-5 py-3">
           <div className="text-[11px] text-slate-400">
-            {plan.unresolvedConflictCount > 0 ? (
+            {promptKind === 'class-index' ? (
+              <span>Assign an index number to add this folder to the Class Tree.</span>
+            ) : hasNewBaseNameError && newBaseNameCheck.error ? (
+              <span className="font-medium text-rose-300">{newBaseNameCheck.error}</span>
+            ) : needsClassIndexAssignment ? (
+              <span className="font-medium text-amber-300">
+                Assign a Class Index for &ldquo;{scanned.root.name}&rdquo; to continue.
+              </span>
+            ) : plan.unresolvedConflictCount > 0 ? (
               <span className="font-medium text-amber-300">
                 Resolve {plan.unresolvedConflictCount} conflict
                 {plan.unresolvedConflictCount === 1 ? '' : 's'} in the Conflicts tab to continue.
@@ -1300,17 +1777,29 @@ export function ImportProgressModal({
             >
               Cancel
             </button>
-            <button
-              type="button"
-              disabled={!canConfirm}
-              onClick={handleConfirmClick}
-              data-keytip="I"
-              data-keytip-label="Confirm Import"
-              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              Confirm Import
-            </button>
+            {promptKind === 'class-index' ? (
+              <button
+                type="button"
+                disabled={!isClassPromptIndexValid}
+                onClick={handleApplyClassIndexPrompt}
+                className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                Apply Index &amp; Preview
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!canConfirm}
+                onClick={handleConfirmClick}
+                data-keytip="I"
+                data-keytip-label="Confirm Import"
+                className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                Confirm Import
+              </button>
+            )}
           </div>
         </div>
       </div>

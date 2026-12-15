@@ -8,7 +8,12 @@ import {
   previewExcelBuffer,
   previewPptxBuffer,
   previewWordBuffer,
+  validateOfficePreviewSize,
 } from './office-preview';
+
+function isUncPath(targetPath: string): boolean {
+  return /^(\\\\|\/\/)/.test(targetPath.trim());
+}
 
 export interface PreviewWorkerRequest {
   id: number;
@@ -27,7 +32,46 @@ export interface PreviewWorkerResponse {
 if (parentPort) {
   parentPort.on('message', async (msg: PreviewWorkerRequest) => {
     try {
-      const buf = await fs.readFile(msg.absPath);
+      if (!msg?.absPath || isUncPath(msg.absPath)) {
+        throw new Error('Remote or invalid preview path blocked.');
+      }
+      const realAbs = await fs.realpath(msg.absPath);
+      if (isUncPath(realAbs)) {
+        throw new Error('Remote preview target blocked.');
+      }
+      const stat = await fs.stat(realAbs);
+      if (!stat.isFile()) {
+        throw new Error('Preview target is not a regular file.');
+      }
+      const sizeReason = validateOfficePreviewSize(msg.ext, stat.size);
+      if (sizeReason) {
+        parentPort?.postMessage({
+          id: msg.id,
+          ok: true,
+          result: {
+            kind: 'unsupported',
+            ext: msg.ext,
+            sizeBytes: stat.size,
+            reason: sizeReason,
+          },
+        } satisfies PreviewWorkerResponse);
+        return;
+      }
+      const buf = await fs.readFile(realAbs);
+      const actualSizeReason = validateOfficePreviewSize(msg.ext, buf.length);
+      if (actualSizeReason) {
+        parentPort?.postMessage({
+          id: msg.id,
+          ok: true,
+          result: {
+            kind: 'unsupported',
+            ext: msg.ext,
+            sizeBytes: buf.length,
+            reason: actualSizeReason,
+          },
+        } satisfies PreviewWorkerResponse);
+        return;
+      }
       let result: ExplorerPreviewResult;
       if (EXCEL_PREVIEW_EXTS.has(msg.ext)) {
         result = await previewExcelBuffer(buf, msg.ext, msg.detailMode);

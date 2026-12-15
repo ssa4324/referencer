@@ -74,6 +74,7 @@ import {
   type VirtualCopySourceItem,
 } from '../core/virtualDraft';
 import { AppMenuBar } from './components/AppMenuBar';
+import { BaseFolderSwitcher } from './components/BaseFolderSwitcher';
 import { ClassTree } from './components/ClassTree';
 import { FileExplorer } from './components/FileExplorer';
 import { FilePreviewPanel, formatBytes } from './components/FilePreviewPanel';
@@ -82,6 +83,8 @@ import { HistoryDrawer } from './components/HistoryDrawer';
 import {
   ImportProgressModal,
   PostImportReportModal,
+  type ImportBaseTargetMode,
+  type ImportModalLaunchMode,
 } from './components/ImportProgressModal';
 import {
   SchemaBuilder,
@@ -92,17 +95,89 @@ import { StagingQueue } from './components/StagingQueue';
 import { BaseFolderSetup, WorkspaceWelcome } from './components/WelcomeScreen';
 import {
   FinalizeProgressModal,
+  NewBaseFolderModal,
   SkippedFilesModal,
   WorkspaceSettingsModal,
 } from './components/WorkspaceModals';
 
 type MainViewMode = 'stage' | 'schema' | 'explorer';
 
+function toOsPathKey(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  return /^[a-zA-Z]:/.test(trimmed) || /^(\\\\|\/\/)/.test(trimmed)
+    ? trimmed.toLowerCase()
+    : trimmed;
+}
+
+function estimatePreviewBytes(res: ExplorerPreviewResult): number {
+  switch (res.kind) {
+    case 'text':
+      return res.text.length * 2 + 256;
+    case 'word':
+      return res.html.length * 2 + 512;
+    case 'image':
+      return (res.dataUrl?.length ?? 0) * 2 + 256;
+    case 'pdf':
+      return (res.dataUrl?.length ?? 0) * 2 + 256;
+    case 'excel':
+      return res.sheets.reduce(
+        (sum, s) =>
+          sum +
+          s.rows.reduce(
+            (rSum, row) => rSum + row.reduce((cSum, cell) => cSum + cell.length * 2, 0),
+            0
+          ),
+        256
+      );
+    case 'pptx':
+      return res.slides.reduce(
+        (sum, s) =>
+          sum +
+          s.title.length * 2 +
+          s.notes.length * 2 +
+          s.paragraphs.reduce((pSum, p) => pSum + p.length * 2, 0) +
+          s.images.reduce((iSum, img) => iSum + img.length * 2, 0),
+        256
+      );
+    case 'unsupported':
+      return 256;
+  }
+}
+
+function getBaseOwnerKey(
+  ws: Pick<WorkspaceConfig, 'rootPath' | 'activeBaseId'> | null | undefined
+): string {
+  if (!ws) return '';
+  return `${ws.rootPath}::${ws.activeBaseId || 'default'}`;
+}
+
+function getFinalizedOwnerKey(
+  ws:
+    | Pick<WorkspaceConfig, 'rootPath' | 'activeBaseId' | 'baseFolderName'>
+    | null
+    | undefined
+): string {
+  if (!ws) return '';
+  return `${ws.rootPath}::${ws.activeBaseId || 'default'}::${ws.baseFolderName ?? ''}`;
+}
+
+function isSameWorkspaceBase(
+  a: Pick<WorkspaceConfig, 'rootPath' | 'activeBaseId'> | null | undefined,
+  b: Pick<WorkspaceConfig, 'rootPath' | 'activeBaseId'> | null | undefined
+): boolean {
+  if (!a || !b) return false;
+  return (
+    a.rootPath === b.rootPath &&
+    (a.activeBaseId || 'default') === (b.activeBaseId || 'default')
+  );
+}
+
 export function App() {
   const [workspace, setWorkspace] = useState<WorkspaceConfig | null>(null);
   const workspaceRef = useRef<WorkspaceConfig | null>(workspace);
   workspaceRef.current = workspace;
   const openWsReqIdRef = useRef(0);
+  const draftSyncReqIdRef = useRef(0);
   const [recentWorkspaces, setRecentWorkspaces] = useState<RecentWorkspace[]>([]);
   const [baseFolderDraft, setBaseFolderDraft] = useState('Organized_Vault');
 
@@ -119,6 +194,7 @@ export function App() {
   const [activeSchemaId, setActiveSchemaId] = useState<string>('');
   const [schemaBuilderMode, setSchemaBuilderMode] =
     useState<SchemaBuilderMode>('classes');
+  const [schemaSampleOrigName, setSchemaSampleOrigName] = useState('naMti-reTurn');
 
   const [explorerRelDir, setExplorerRelDir] = useState('');
   const [activeDeckFileId, setActiveDeckFileId] = useState<string | null>(null);
@@ -143,12 +219,13 @@ export function App() {
   const finalizedCacheRef = useRef(finalizedCache);
   finalizedCacheRef.current = finalizedCache;
   const finalizedCacheKeyRef = useRef('');
-  const draftLoadedRootRef = useRef<string | null>(null);
+  const draftLoadedOwnerRef = useRef<string | null>(null);
   const saveWsTimerRef = useRef<number | null>(null);
   const saveDraftTimerRef = useRef<number | null>(null);
   const pendingWsSaveRef = useRef<WorkspaceConfig | null>(null);
   const pendingDraftSaveRef = useRef<{
     rootPath: string;
+    baseId?: string;
     draft: VirtualDraftState;
   } | null>(null);
   const inFlightSavesRef = useRef<Set<Promise<unknown>>>(new Set());
@@ -164,6 +241,10 @@ export function App() {
 
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isNewBaseModalOpen, setIsNewBaseModalOpen] = useState(false);
+  const [isBaseActionBusy, setIsBaseActionBusy] = useState(false);
+  const isBaseActionBusyRef = useRef(isBaseActionBusy);
+  isBaseActionBusyRef.current = isBaseActionBusy;
   const [settingsBaseDraft, setSettingsBaseDraft] = useState('');
   const [isBusy, setIsBusy] = useState(false);
   const isBusyRef = useRef(isBusy);
@@ -171,6 +252,10 @@ export function App() {
   const [finalizeProgress, setFinalizeProgress] = useState<FinalizeProgress | null>(null);
   const [skippedReport, setSkippedReport] = useState<FinalizeSkippedItem[] | null>(null);
   const [importScanned, setImportScanned] = useState<ScannedImportTree | null>(null);
+  const [importLaunchConfig, setImportLaunchConfig] = useState<{
+    mode: ImportModalLaunchMode;
+    baseTarget: ImportBaseTargetMode;
+  }>({ mode: 'auto', baseTarget: 'current' });
   const [postImportReport, setPostImportReport] = useState<{
     summary: ImportAppliedSummary;
     scanIssues: ImportIssue[];
@@ -284,12 +369,17 @@ export function App() {
   }, [resizingDivider, mainView, isStagePreviewCollapsed]);
 
   const previewCacheRef = useRef<Map<string, ExplorerPreviewResult>>(new Map());
+  const previewEntryBytesRef = useRef<Map<string, number>>(new Map());
+  const previewCacheBytesRef = useRef(0);
   const previewCacheEpochRef = useRef(0);
   const [previewEpoch, setPreviewEpoch] = useState(0);
   const lastStagePreviewStartRef = useRef(0);
   const MAX_PREVIEW_CACHE = 48;
-  const [stagePreviewDetailMode, setStagePreviewDetailMode] =
-    useState<PreviewDetailMode>('focused');
+  const MAX_PREVIEW_CACHE_BYTES = 16 * 1024 * 1024;
+  const [stagePreviewModeState, setStagePreviewModeState] = useState<{
+    fileId: string | null;
+    mode: PreviewDetailMode;
+  }>({ fileId: null, mode: 'focused' });
 
   const isPreviewCompleteForFull = useCallback((res: ExplorerPreviewResult): boolean => {
     if (res.kind === 'pdf' || res.kind === 'image' || res.kind === 'unsupported') {
@@ -342,8 +432,47 @@ export function App() {
   const invalidatePreviews = useCallback(() => {
     previewCacheEpochRef.current += 1;
     previewCacheRef.current.clear();
+    previewEntryBytesRef.current.clear();
+    previewCacheBytesRef.current = 0;
     setPreviewEpoch((e) => e + 1);
+    void import('./utils/pdfPreviewEngine')
+      .then((m) => m.clearPdfPreviewCaches())
+      .catch(() => {});
   }, []);
+
+  const setCachedPreviewEntry = useCallback(
+    (baseKey: string, detailMode: PreviewDetailMode, res: ExplorerPreviewResult) => {
+      const cache = previewCacheRef.current;
+      const entryBytesMap = previewEntryBytesRef.current;
+      const key = `${baseKey}::${detailMode}`;
+      const nextBytes = estimatePreviewBytes(res);
+      if (nextBytes > MAX_PREVIEW_CACHE_BYTES) {
+        return;
+      }
+      if (cache.has(key)) {
+        cache.delete(key);
+        const prevBytes = entryBytesMap.get(key) ?? 0;
+        previewCacheBytesRef.current = Math.max(0, previewCacheBytesRef.current - prevBytes);
+        entryBytesMap.delete(key);
+      }
+      while (
+        cache.size > 0 &&
+        (cache.size >= MAX_PREVIEW_CACHE ||
+          previewCacheBytesRef.current + nextBytes > MAX_PREVIEW_CACHE_BYTES)
+      ) {
+        const oldest = cache.keys().next().value;
+        if (oldest === undefined) break;
+        cache.delete(oldest);
+        const oldBytes = entryBytesMap.get(oldest) ?? 0;
+        previewCacheBytesRef.current = Math.max(0, previewCacheBytesRef.current - oldBytes);
+        entryBytesMap.delete(oldest);
+      }
+      cache.set(key, res);
+      entryBytesMap.set(key, nextBytes);
+      previewCacheBytesRef.current += nextBytes;
+    },
+    []
+  );
 
   const readPreviewCached = useCallback(
     async (
@@ -356,7 +485,7 @@ export function App() {
       detailMode: PreviewDetailMode = 'focused'
     ): Promise<ExplorerPreviewResult> => {
       const startEpoch = previewCacheEpochRef.current;
-      const baseKey = `${ws.rootPath}::${origin}::${sourcePath || relPath}::${sizeBytes}::${mtimeMs}`;
+      const baseKey = `${ws.rootPath}::${ws.activeBaseId || 'default'}::${origin}::${sourcePath || relPath}::${sizeBytes}::${mtimeMs}`;
       const hit = getCachedPreviewEntry(baseKey, detailMode);
       if (hit) {
         return hit;
@@ -369,17 +498,11 @@ export function App() {
         detailMode
       );
       if (previewCacheEpochRef.current === startEpoch) {
-        const cache = previewCacheRef.current;
-        const key = `${baseKey}::${detailMode}`;
-        if (cache.size >= MAX_PREVIEW_CACHE) {
-          const oldest = cache.keys().next().value;
-          if (oldest !== undefined) cache.delete(oldest);
-        }
-        cache.set(key, res);
+        setCachedPreviewEntry(baseKey, detailMode, res);
       }
       return res;
     },
-    [getCachedPreviewEntry]
+    [getCachedPreviewEntry, setCachedPreviewEntry]
   );
 
   useEffect(() => {
@@ -412,12 +535,17 @@ export function App() {
       } catch {
         // Non-blocking duplicate scan
       }
-    }, 280);
+    }, 450);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [workspace?.rootPath, workspace?.baseFolderName, virtualDraft.files]);
+  }, [
+    workspace?.rootPath,
+    workspace?.activeBaseId,
+    workspace?.baseFolderName,
+    virtualDraft.files,
+  ]);
 
   useEffect(() => {
     if (!banner || banner.type !== 'success') return;
@@ -434,7 +562,7 @@ export function App() {
       forceRefresh = false
     ): Promise<ExplorerEntry[]> => {
       if (!ws.baseFolderName) return [];
-      const ownerKey = `${ws.rootPath}::${ws.baseFolderName}`;
+      const ownerKey = getFinalizedOwnerKey(ws);
       const cleanRel = normalizeRel(relDir);
       const dirKey = cleanRel.toLowerCase();
 
@@ -447,7 +575,7 @@ export function App() {
         const entries = await window.referencerApi.listFinalizedDir(ws, cleanRel);
         if (
           workspaceRef.current &&
-          (workspaceRef.current.rootPath !== ws.rootPath ||
+          (!isSameWorkspaceBase(workspaceRef.current, ws) ||
             workspaceRef.current.baseFolderName !== ws.baseFolderName)
         ) {
           return [];
@@ -486,11 +614,20 @@ export function App() {
 
   useEffect(() => {
     if (!workspace || !workspace.baseFolderName) return;
-    const startRoot = workspace.rootPath;
+    const startWs = workspace;
+    const syncReqId = ++draftSyncReqIdRef.current;
 
-    // Fetch finalized names for any draft target folders not yet cached so sequence sync avoids collisions
+    const syncedImmediately = syncVirtualDraftWithTree(
+      virtualDraftRef.current,
+      workspace,
+      finalizedNamesByDirRef.current
+    );
+    virtualDraftRef.current = syncedImmediately;
+    setVirtualDraft(syncedImmediately);
+
+    // Fetch finalized names for post-sync target folders not yet cached so sequence sync avoids collisions
     const uncachedDirs = new Set<string>();
-    for (const file of virtualDraftRef.current.files) {
+    for (const file of syncedImmediately.files) {
       const parent = normalizeRel(parentRelOf(file.relPath));
       const key = parent.toLowerCase();
       if (!Object.prototype.hasOwnProperty.call(finalizedCacheRef.current, key)) {
@@ -498,28 +635,20 @@ export function App() {
       }
     }
 
-    const runSync = (namesByDir: Record<string, string[]>) => {
-      setVirtualDraft((prev) => {
-        const next = syncVirtualDraftWithTree(prev, workspace, namesByDir);
-        virtualDraftRef.current = next;
-        return next;
-      });
-    };
-
-    // Purely in-memory reconciliation (<1ms) immediately, plus background backfill if needed
-    runSync(finalizedNamesByDirRef.current);
-
     if (uncachedDirs.size > 0) {
-      const ownerKey = `${workspace.rootPath}::${workspace.baseFolderName}`;
+      const ownerKey = getFinalizedOwnerKey(startWs);
       void Promise.all(
         [...uncachedDirs].map(async (rel) => {
-          const entries = await loadFinalizedDir(workspace, rel);
+          const entries = await loadFinalizedDir(startWs, rel);
           return [normalizeRel(rel).toLowerCase(), entries] as const;
         })
       ).then((loadedPairs) => {
+        const latestWs = workspaceRef.current;
         if (
-          workspaceRef.current?.rootPath !== startRoot ||
-          workspaceRef.current?.baseFolderName !== workspace.baseFolderName
+          draftSyncReqIdRef.current !== syncReqId ||
+          !latestWs ||
+          !isSameWorkspaceBase(latestWs, startWs) ||
+          latestWs.baseFolderName !== startWs.baseFolderName
         ) {
           return;
         }
@@ -532,12 +661,17 @@ export function App() {
         for (const [k, entries] of loadedPairs) {
           freshNamesByDir[k] = entries.map((e) => e.name);
         }
-        runSync(freshNamesByDir);
+        setVirtualDraft((prev) => {
+          const next = syncVirtualDraftWithTree(prev, latestWs, freshNamesByDir);
+          virtualDraftRef.current = next;
+          return next;
+        });
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     workspace?.rootPath,
+    workspace?.activeBaseId,
     workspace?.baseFolderName,
     workspace?.schemas,
     workspace?.defaultSchemaId,
@@ -550,6 +684,7 @@ export function App() {
     void loadFinalizedDir(workspace, explorerRelDir);
   }, [
     workspace?.rootPath,
+    workspace?.activeBaseId,
     workspace?.baseFolderName,
     explorerRelDir,
     loadFinalizedDir,
@@ -574,7 +709,7 @@ export function App() {
 
   useEffect(() => {
     if (!workspace || !workspace.baseFolderName || stagedFiles.length === 0) return;
-    const ownerKey = `${workspace.rootPath}::${workspace.baseFolderName}`;
+    const ownerKey = getFinalizedOwnerKey(workspace);
     const seenNodeIds = new Set<string>();
     for (const sug of Object.values(deckSuggestionsByFileId)) {
       const candIds = [sug.nodeId, ...(sug.alternates ?? []).map((a) => a.nodeId)];
@@ -606,9 +741,20 @@ export function App() {
     }
   }, [activeDeckFile, isStagePreviewExpanded]);
 
-  useEffect(() => {
-    setStagePreviewDetailMode('focused');
-  }, [activeDeckFile?.id]);
+  const stagePreviewDetailMode: PreviewDetailMode =
+    activeDeckFile?.id && stagePreviewModeState.fileId === activeDeckFile.id
+      ? stagePreviewModeState.mode
+      : 'focused';
+
+  const handleChangeStagePreviewDetailMode = useCallback(
+    (nextMode: PreviewDetailMode) => {
+      setStagePreviewModeState({
+        fileId: activeDeckFileIdRef.current ?? stagedFilesRef.current[0]?.id ?? null,
+        mode: nextMode,
+      });
+    },
+    []
+  );
 
   useEffect(() => {
     if (!workspace || !activeDeckFile || mainView !== 'stage' || isStagePreviewCollapsed) {
@@ -620,7 +766,7 @@ export function App() {
     }
     const reqId = ++stagePreviewReqIdRef.current;
     const fileName = `${activeDeckFile.originalName}${activeDeckFile.ext}`;
-    const baseKey = `${workspace.rootPath}::draft::${activeDeckFile.sourcePath}::${activeDeckFile.sizeBytes}::${activeDeckFile.mtimeMs}`;
+    const baseKey = `${workspace.rootPath}::${workspace.activeBaseId || 'default'}::draft::${activeDeckFile.sourcePath}::${activeDeckFile.sizeBytes}::${activeDeckFile.mtimeMs}`;
     const cached = getCachedPreviewEntry(baseKey, stagePreviewDetailMode);
     if (cached) {
       setStagePreviewState({ result: cached, loading: false, error: null });
@@ -664,6 +810,7 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [
     workspace?.rootPath,
+    workspace?.activeBaseId,
     workspace?.baseFolderName,
     activeDeckFile?.id,
     activeDeckFile?.sourcePath,
@@ -675,6 +822,74 @@ export function App() {
     previewEpoch,
     getCachedPreviewEntry,
     readPreviewCached,
+  ]);
+
+  // Phase 3: Pre-warm the adjacent File Deck item after active preview finishes
+  useEffect(() => {
+    if (
+      !workspace ||
+      !activeDeckFile ||
+      mainView !== 'stage' ||
+      isStagePreviewCollapsed ||
+      stagePreviewState.loading
+    ) {
+      return;
+    }
+    const idx = stagedFiles.findIndex((f) => f.id === activeDeckFile.id);
+    if (idx === -1) return;
+    const neighbor = stagedFiles[idx + 1] ?? stagedFiles[idx - 1];
+    if (!neighbor) return;
+
+    let cancelled = false;
+    const startEpoch = previewCacheEpochRef.current;
+    const timer = window.setTimeout(() => {
+      const neighborName = `${neighbor.originalName}${neighbor.ext}`;
+      const baseKey = `${workspace.rootPath}::${workspace.activeBaseId || 'default'}::draft::${neighbor.sourcePath}::${neighbor.sizeBytes}::${neighbor.mtimeMs}`;
+      const existing = getCachedPreviewEntry(baseKey, 'focused');
+      if (existing) {
+        if (existing.kind === 'pdf' && existing.previewUrl) {
+          void import('./utils/pdfPreviewEngine')
+            .then((m) => m.warmPdfPreview(existing.previewUrl!))
+            .catch(() => {});
+        }
+        return;
+      }
+
+      void window.referencerApi
+        .warmExplorerPreview(
+          workspace,
+          neighborName,
+          'draft',
+          neighbor.sourcePath,
+          'focused'
+        )
+        .then((res) => {
+          if (cancelled || previewCacheEpochRef.current !== startEpoch) return;
+          setCachedPreviewEntry(baseKey, 'focused', res);
+          if (res.kind === 'pdf' && res.previewUrl) {
+            void import('./utils/pdfPreviewEngine')
+              .then((m) => (cancelled ? undefined : m.warmPdfPreview(res.previewUrl!)))
+              .catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }, 200);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    workspace?.rootPath,
+    workspace?.activeBaseId,
+    workspace?.baseFolderName,
+    activeDeckFile?.id,
+    stagedFiles,
+    mainView,
+    isStagePreviewCollapsed,
+    stagePreviewState.loading,
+    getCachedPreviewEntry,
+    setCachedPreviewEntry,
   ]);
 
   const flushPendingSaves = useCallback((): Promise<void> => {
@@ -696,34 +911,44 @@ export function App() {
       saveDraftTimerRef.current = null;
     }
     if (pendingDraftSaveRef.current) {
-      const { rootPath, draft } = pendingDraftSaveRef.current;
+      const { rootPath, baseId, draft } = pendingDraftSaveRef.current;
       pendingDraftSaveRef.current = null;
       ops.push(
-        trackSavePromise(window.referencerApi.saveDraftState(rootPath, draft)).catch(() => {})
+        trackSavePromise(
+          window.referencerApi.saveDraftState(rootPath, draft, baseId)
+        ).catch(() => {})
       );
     }
     return ops.length > 0 ? Promise.all(ops).then(() => {}) : Promise.resolve();
   }, [trackSavePromise]);
 
   useEffect(() => {
-    if (!workspace || draftLoadedRootRef.current !== workspace.rootPath) return;
+    const ownerKey = getBaseOwnerKey(workspace);
+    if (!workspace || !ownerKey || draftLoadedOwnerRef.current !== ownerKey) return;
     if (saveDraftTimerRef.current !== null) {
       window.clearTimeout(saveDraftTimerRef.current);
     }
     const rootPath = workspace.rootPath;
+    const baseId = workspace.activeBaseId;
     const draftToSave: VirtualDraftState = {
       ...virtualDraft,
       deckFiles: stagedFiles,
     };
-    pendingDraftSaveRef.current = { rootPath, draft: draftToSave };
+    pendingDraftSaveRef.current = { rootPath, baseId, draft: draftToSave };
     saveDraftTimerRef.current = window.setTimeout(() => {
       saveDraftTimerRef.current = null;
       pendingDraftSaveRef.current = null;
       void trackSavePromise(
-        window.referencerApi.saveDraftState(rootPath, draftToSave)
+        window.referencerApi.saveDraftState(rootPath, draftToSave, baseId)
       ).catch(() => {});
     }, 350);
-  }, [virtualDraft, stagedFiles, workspace?.rootPath, trackSavePromise]);
+  }, [
+    virtualDraft,
+    stagedFiles,
+    workspace?.rootPath,
+    workspace?.activeBaseId,
+    trackSavePromise,
+  ]);
 
   useEffect(() => {
     const onBeforeUnload = () => {
@@ -749,8 +974,55 @@ export function App() {
     };
   }, [flushPendingSaves]);
 
+  const focusPreviewPane = useCallback(() => {
+    if (!workspaceRef.current) return;
+    if (mainView === 'stage' && isStagePreviewCollapsed) {
+      setIsStagePreviewCollapsed(false);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          document
+            .querySelector<HTMLElement>('[data-keyboard-region="preview"]')
+            ?.focus({ preventScroll: true });
+        });
+      });
+      return;
+    }
+    const existing = document.querySelector<HTMLElement>(
+      '[data-keyboard-region="preview"]'
+    );
+    if (existing) {
+      existing.focus({ preventScroll: true });
+    } else if (mainView === 'explorer') {
+      window.dispatchEvent(new CustomEvent('referencer:focus-explorer-preview'));
+    }
+  }, [mainView, isStagePreviewCollapsed]);
+
   useEffect(() => {
-    if (!isSettingsOpen && !isHistoryOpen && !skippedReport && !isStagePreviewExpanded) {
+    if (!workspace?.rootPath) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 'v') return;
+      if (document.querySelector('[role="menu"], [role="dialog"], .fixed.inset-0')) {
+        return;
+      }
+      if (mainView === 'stage' && isStagePreviewCollapsed) {
+        e.preventDefault();
+        e.stopPropagation();
+        focusPreviewPane();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [workspace?.rootPath, mainView, isStagePreviewCollapsed, focusPreviewPane]);
+
+  useEffect(() => {
+    if (
+      !isSettingsOpen &&
+      !isNewBaseModalOpen &&
+      !isHistoryOpen &&
+      !skippedReport &&
+      !isStagePreviewExpanded
+    ) {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
@@ -761,6 +1033,11 @@ export function App() {
       } else if (skippedReport && skippedReport.length > 0) {
         e.preventDefault();
         setSkippedReport(null);
+      } else if (isNewBaseModalOpen) {
+        if (!isBaseActionBusyRef.current) {
+          e.preventDefault();
+          setIsNewBaseModalOpen(false);
+        }
       } else if (isHistoryOpen) {
         e.preventDefault();
         setIsHistoryOpen(false);
@@ -771,16 +1048,121 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isSettingsOpen, isHistoryOpen, skippedReport, isStagePreviewExpanded]);
+  }, [
+    isSettingsOpen,
+    isNewBaseModalOpen,
+    isHistoryOpen,
+    skippedReport,
+    isStagePreviewExpanded,
+  ]);
+
+  const applyLoadedWorkspaceSession = async (
+    ws: WorkspaceConfig,
+    loadedDraft: VirtualDraftState,
+    hist: TransactionBatch[],
+    reqId: number,
+    options?: {
+      keepSettingsOpen?: boolean;
+      nextMainView?: MainViewMode;
+    }
+  ): Promise<boolean> => {
+    const initialFinalizedNames: Record<string, string[]> = {};
+    const initialFinalizedCache: Record<string, ExplorerEntry[]> = {};
+    if (ws.baseFolderName) {
+      const prefetchDirs = new Set<string>(['']);
+      for (const f of loadedDraft.files) {
+        const parent = normalizeRel(parentRelOf(f.relPath));
+        if (parent) prefetchDirs.add(parent);
+      }
+      const prefetched = await Promise.all(
+        [...prefetchDirs].map(async (rel) => {
+          const entries = await window.referencerApi.listFinalizedDir(ws, rel).catch(() => []);
+          return [rel, entries] as const;
+        })
+      );
+      if (openWsReqIdRef.current !== reqId) return false;
+      for (const [rel, entries] of prefetched) {
+        const key = normalizeRel(rel).toLowerCase();
+        initialFinalizedCache[key] = entries;
+        initialFinalizedNames[key] = entries
+          .filter((e) => !e.isDir)
+          .map((e) => e.name);
+      }
+    }
+
+    const syncedDraft = ws.baseFolderName
+      ? syncVirtualDraftWithTree(loadedDraft, ws, initialFinalizedNames)
+      : loadedDraft;
+
+    const savedDeck = Array.isArray(loadedDraft.deckFiles)
+      ? loadedDraft.deckFiles
+      : [];
+    let restoredDeck: StagedFile[] = [];
+    if (savedDeck.length > 0) {
+      const liveStats = await window.referencerApi
+        .statPaths(savedDeck.map((f) => f.sourcePath))
+        .catch(() => []);
+      if (openWsReqIdRef.current !== reqId) return false;
+      const statByPath = new Map(
+        liveStats.map((s) => [toOsPathKey(s.sourcePath), s])
+      );
+      restoredDeck = savedDeck.flatMap((item) => {
+        const fresh = statByPath.get(toOsPathKey(item.sourcePath));
+        if (!fresh) return [];
+        return [{ ...item, sizeBytes: fresh.sizeBytes, mtimeMs: fresh.mtimeMs }];
+      });
+    }
+
+    const { deckFiles: _ignoredDeck, ...cleanVirtualDraft } = syncedDraft;
+    finalizedCacheKeyRef.current = getFinalizedOwnerKey(ws);
+    const nextFinalizedCache: Record<string, ExplorerEntry[]> = ws.baseFolderName
+      ? initialFinalizedCache
+      : {};
+    finalizedCacheRef.current = nextFinalizedCache;
+    setFinalizedCache(nextFinalizedCache);
+    workspaceRef.current = ws;
+    setWorkspace(ws);
+    virtualDraftRef.current = cleanVirtualDraft;
+    setVirtualDraft(cleanVirtualDraft);
+    draftLoadedOwnerRef.current = getBaseOwnerKey(ws);
+    setHistory(hist);
+    stagedFilesRef.current = restoredDeck;
+    setStagedFiles(restoredDeck);
+    setSmartNameConfigByFileId({});
+    setPendingPromptQueue([]);
+    setIsHistoryOpen(false);
+    if (options?.keepSettingsOpen) {
+      setSettingsBaseDraft(ws.baseFolderName ?? 'Vault');
+    } else {
+      setIsSettingsOpen(false);
+    }
+    setIsNewBaseModalOpen(false);
+    setSkippedReport(null);
+    setImportScanned(null);
+    setPostImportReport(null);
+    setIsStagePreviewExpanded(false);
+    setSchemaSampleOrigName('naMti-reTurn');
+    setExplorerRelDir('');
+    const initialActiveId = restoredDeck[0]?.id ?? null;
+    activeDeckFileIdRef.current = initialActiveId;
+    setActiveDeckFileId(initialActiveId);
+    setActiveSchemaId(ws.defaultSchemaId || ws.schemas[0]?.id || '');
+    const flat = flattenTree(ws.tree, ws.codeSeparator);
+    setSelectedNodeId(flat.length > 0 ? flat[0].node.id : null);
+    if (options?.nextMainView) {
+      setMainView(options.nextMainView);
+    }
+    return true;
+  };
 
   const openWorkspacePath = async (rootPath: string) => {
-    if (isBusyRef.current || isUndoingRef.current) return;
+    if (isBusyRef.current || isUndoingRef.current || isBaseActionBusyRef.current) return;
     const reqId = ++openWsReqIdRef.current;
     invalidatePreviews();
     try {
       await flushPendingSaves();
       if (openWsReqIdRef.current !== reqId) return;
-      draftLoadedRootRef.current = null;
+      draftLoadedOwnerRef.current = null;
 
       const [ws, loadedDraft, hist] = await Promise.all([
         window.referencerApi.openWorkspace(rootPath),
@@ -789,68 +1171,11 @@ export function App() {
       ]);
       if (openWsReqIdRef.current !== reqId) return;
 
-      let initialFinalizedNames: Record<string, string[]> = {};
-      let rootEntries: ExplorerEntry[] = [];
-      if (ws.baseFolderName) {
-        rootEntries = await window.referencerApi.listFinalizedDir(ws, '');
-        if (openWsReqIdRef.current !== reqId) return;
-        initialFinalizedNames = { '': rootEntries.map((e) => e.name) };
-      }
+      const applied = await applyLoadedWorkspaceSession(ws, loadedDraft, hist, reqId, {
+        nextMainView: 'stage',
+      });
+      if (!applied) return;
 
-      const syncedDraft = ws.baseFolderName
-        ? syncVirtualDraftWithTree(loadedDraft, ws, initialFinalizedNames)
-        : loadedDraft;
-
-      const savedDeck = Array.isArray(loadedDraft.deckFiles)
-        ? loadedDraft.deckFiles
-        : [];
-      let restoredDeck: StagedFile[] = [];
-      if (savedDeck.length > 0) {
-        const liveStats = await window.referencerApi
-          .statPaths(savedDeck.map((f) => f.sourcePath))
-          .catch(() => []);
-        if (openWsReqIdRef.current !== reqId) return;
-        const statByPath = new Map(
-          liveStats.map((s) => [s.sourcePath.toLowerCase(), s])
-        );
-        restoredDeck = savedDeck.flatMap((item) => {
-          const fresh = statByPath.get(item.sourcePath.toLowerCase());
-          if (!fresh) return [];
-          return [{ ...item, sizeBytes: fresh.sizeBytes, mtimeMs: fresh.mtimeMs }];
-        });
-      }
-
-      const { deckFiles: _ignoredDeck, ...cleanVirtualDraft } = syncedDraft;
-      finalizedCacheKeyRef.current = `${ws.rootPath}::${ws.baseFolderName ?? ''}`;
-      const nextFinalizedCache: Record<string, ExplorerEntry[]> = ws.baseFolderName
-        ? { '': rootEntries }
-        : {};
-      finalizedCacheRef.current = nextFinalizedCache;
-      setFinalizedCache(nextFinalizedCache);
-      workspaceRef.current = ws;
-      setWorkspace(ws);
-      virtualDraftRef.current = cleanVirtualDraft;
-      setVirtualDraft(cleanVirtualDraft);
-      draftLoadedRootRef.current = ws.rootPath;
-      setHistory(hist);
-      stagedFilesRef.current = restoredDeck;
-      setStagedFiles(restoredDeck);
-      setSmartNameConfigByFileId({});
-      setPendingPromptQueue([]);
-      setIsHistoryOpen(false);
-      setIsSettingsOpen(false);
-      setSkippedReport(null);
-      setImportScanned(null);
-      setPostImportReport(null);
-      setIsStagePreviewExpanded(false);
-      setExplorerRelDir('');
-      const initialActiveId = restoredDeck[0]?.id ?? null;
-      activeDeckFileIdRef.current = initialActiveId;
-      setActiveDeckFileId(initialActiveId);
-      setActiveSchemaId(ws.defaultSchemaId || ws.schemas[0]?.id || '');
-      const flat = flattenTree(ws.tree, ws.codeSeparator);
-      setSelectedNodeId(flat.length > 0 ? flat[0].node.id : null);
-      setMainView('stage');
       const recents = await window.referencerApi.getRecentWorkspaces();
       if (openWsReqIdRef.current !== reqId) return;
       setRecentWorkspaces(recents);
@@ -858,7 +1183,7 @@ export function App() {
     } catch (err) {
       if (openWsReqIdRef.current !== reqId) return;
       if (workspaceRef.current) {
-        draftLoadedRootRef.current = workspaceRef.current.rootPath;
+        draftLoadedOwnerRef.current = getBaseOwnerKey(workspaceRef.current);
       }
       window.referencerApi.getRecentWorkspaces().then(setRecentWorkspaces).catch(() => {});
       setBanner({
@@ -868,8 +1193,108 @@ export function App() {
     }
   };
 
+  const runBaseProfileTransition = async (
+    action: (rootPath: string) => Promise<WorkspaceConfig>,
+    options: {
+      keepSettingsOpen?: boolean;
+      successBanner?: (ws: WorkspaceConfig) => string;
+      rethrowError?: boolean;
+      fallbackError: string;
+    }
+  ) => {
+    const currentWs = workspaceRef.current;
+    if (
+      !currentWs ||
+      isBusyRef.current ||
+      isUndoingRef.current ||
+      isBaseActionBusyRef.current
+    ) {
+      return;
+    }
+    const reqId = ++openWsReqIdRef.current;
+    isBaseActionBusyRef.current = true;
+    setIsBaseActionBusy(true);
+    invalidatePreviews();
+    try {
+      await flushPendingSaves();
+      if (openWsReqIdRef.current !== reqId) return;
+      draftLoadedOwnerRef.current = null;
+
+      const nextWs = await action(currentWs.rootPath);
+      if (openWsReqIdRef.current !== reqId) return;
+
+      const [loadedDraft, hist] = await Promise.all([
+        window.referencerApi.loadDraftState(nextWs.rootPath, nextWs.activeBaseId),
+        window.referencerApi.listHistory(nextWs.rootPath, nextWs.activeBaseId),
+      ]);
+      if (openWsReqIdRef.current !== reqId) return;
+
+      const applied = await applyLoadedWorkspaceSession(
+        nextWs,
+        loadedDraft,
+        hist,
+        reqId,
+        { keepSettingsOpen: options.keepSettingsOpen }
+      );
+      if (!applied) return;
+
+      setBanner(
+        options.successBanner
+          ? { type: 'success', text: options.successBanner(nextWs) }
+          : null
+      );
+    } catch (err) {
+      if (openWsReqIdRef.current !== reqId) return;
+      if (workspaceRef.current) {
+        draftLoadedOwnerRef.current = getBaseOwnerKey(workspaceRef.current);
+      }
+      if (options.rethrowError) {
+        throw err;
+      }
+      setBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : options.fallbackError,
+      });
+    } finally {
+      isBaseActionBusyRef.current = false;
+      setIsBaseActionBusy(false);
+    }
+  };
+
+  const handleCreateNewBaseFolder = (baseFolderName: string) =>
+    runBaseProfileTransition(
+      (rootPath) => window.referencerApi.createBaseFolder(rootPath, baseFolderName),
+      {
+        rethrowError: true,
+        fallbackError: 'Failed to create Base Folder profile.',
+        successBanner: (ws) =>
+          `Created and switched to Base Folder "${ws.baseFolderName}".`,
+      }
+    );
+
+  const handleSwitchBaseFolder = (baseId: string) =>
+    runBaseProfileTransition(
+      (rootPath) => window.referencerApi.switchBaseFolder(rootPath, baseId),
+      {
+        fallbackError: 'Failed to switch Base Folder profile.',
+        successBanner: (ws) =>
+          `Switched to Base Folder "${ws.baseFolderName ?? 'Vault'}".`,
+      }
+    );
+
+  const handleDeleteBaseFolder = (baseId: string) =>
+    runBaseProfileTransition(
+      (rootPath) => window.referencerApi.deleteBaseFolder(rootPath, baseId),
+      {
+        keepSettingsOpen: true,
+        fallbackError: 'Failed to remove Base Folder profile.',
+        successBanner: () =>
+          'Removed Base Folder profile metadata. Finalized files on disk were kept.',
+      }
+    );
+
   const handlePickWorkspace = async () => {
-    if (isBusyRef.current || isUndoingRef.current) return;
+    if (isBusyRef.current || isUndoingRef.current || isBaseActionBusyRef.current) return;
     const dir = await window.referencerApi.pickWorkspaceDirectory();
     if (dir) {
       await openWorkspacePath(dir);
@@ -889,14 +1314,40 @@ export function App() {
             : null
           : updater;
       if (!nextWs) return;
-      if (prevWs && prevWs.baseFolderName !== nextWs.baseFolderName) {
-        finalizedCacheKeyRef.current = `${nextWs.rootPath}::${nextWs.baseFolderName ?? ''}`;
+      let effectiveNextWs = nextWs;
+      if (
+        prevWs &&
+        prevWs.baseFolderName !== nextWs.baseFolderName &&
+        Array.isArray(nextWs.baseProfiles)
+      ) {
+        const activeId = nextWs.activeBaseId || 'default';
+        effectiveNextWs = {
+          ...nextWs,
+          baseProfiles: nextWs.baseProfiles.map((p) =>
+            p.id === activeId
+              ? {
+                  id: p.id,
+                  ...(nextWs.baseFolderName
+                    ? { baseFolderName: nextWs.baseFolderName }
+                    : {}),
+                }
+              : p
+          ),
+        };
+      }
+      if (
+        prevWs &&
+        (prevWs.baseFolderName !== effectiveNextWs.baseFolderName ||
+          (prevWs.activeBaseId || 'default') !==
+            (effectiveNextWs.activeBaseId || 'default'))
+      ) {
+        finalizedCacheKeyRef.current = getFinalizedOwnerKey(effectiveNextWs);
         finalizedCacheRef.current = {};
         setFinalizedCache({});
         invalidatePreviews();
       }
-      workspaceRef.current = nextWs;
-      setWorkspace(nextWs);
+      workspaceRef.current = effectiveNextWs;
+      setWorkspace(effectiveNextWs);
 
       if (saveWsTimerRef.current !== null) {
         window.clearTimeout(saveWsTimerRef.current);
@@ -904,7 +1355,9 @@ export function App() {
       }
       const writeNow = () => {
         pendingWsSaveRef.current = null;
-        void trackSavePromise(window.referencerApi.saveWorkspace(nextWs)).catch((err) => {
+        void trackSavePromise(
+          window.referencerApi.saveWorkspace(effectiveNextWs)
+        ).catch((err) => {
           setBanner({
             type: 'error',
             text: err instanceof Error ? err.message : 'Failed to save workspace config.',
@@ -914,14 +1367,14 @@ export function App() {
       if (immediate) {
         writeNow();
       } else {
-        pendingWsSaveRef.current = nextWs;
+        pendingWsSaveRef.current = effectiveNextWs;
         saveWsTimerRef.current = window.setTimeout(() => {
           saveWsTimerRef.current = null;
           writeNow();
         }, 250);
       }
     },
-    [trackSavePromise]
+    [trackSavePromise, invalidatePreviews]
   );
 
   const handleCreateBaseFolder = async () => {
@@ -930,12 +1383,25 @@ export function App() {
     if (safeName.toLowerCase() === '.referencer') {
       safeName = '.referencer_Vault';
     }
+    const activeId = workspace.activeBaseId || 'default';
+    const collision = (workspace.baseProfiles ?? []).some(
+      (p) =>
+        p.id !== activeId &&
+        (p.baseFolderName?.trim().toLowerCase() ?? '') === safeName.toLowerCase()
+    );
+    if (collision) {
+      setBanner({
+        type: 'error',
+        text: `Base folder "${safeName}" already exists in this workspace.`,
+      });
+      return;
+    }
     const nextWs: WorkspaceConfig = { ...workspace, baseFolderName: safeName };
     persistWorkspace(nextWs, true);
-    finalizedCacheKeyRef.current = `${nextWs.rootPath}::${safeName}`;
+    finalizedCacheKeyRef.current = getFinalizedOwnerKey(nextWs);
     setFinalizedCache({});
     const rootEntries = await loadFinalizedDir(nextWs, '', true);
-    if (workspaceRef.current?.rootPath !== nextWs.rootPath) return;
+    if (!isSameWorkspaceBase(workspaceRef.current, nextWs)) return;
     setVirtualDraft((prev) => {
       const next = syncVirtualDraftWithTree(prev, nextWs, {
         '': rootEntries.map((e) => e.name),
@@ -968,21 +1434,24 @@ export function App() {
       autoMatch?: ClassAutoMatchRule | null;
     }
   ) => {
-    if (!workspace) return;
+    if (!workspaceRef.current) return;
     const id = crypto.randomUUID();
-    const nextTree = addClassNode(workspace.tree, parentId, {
-      id,
-      index: payload.index,
-      name: payload.name,
-      schemaId: payload.schemaId,
-      fieldValues: payload.fieldValues,
-      autoMatch: payload.autoMatch,
-      folderPattern: null,
-      filePattern: null,
-      seqPadding: 1,
+    persistWorkspace((prev) => {
+      const nextTree = addClassNode(prev.tree, parentId, {
+        id,
+        index: payload.index,
+        name: payload.name,
+        schemaId: payload.schemaId,
+        fieldValues: payload.fieldValues,
+        autoMatch: payload.autoMatch,
+        folderPattern: null,
+        filePattern: null,
+        seqPadding: 1,
+      });
+      return { ...prev, tree: nextTree };
     });
-    const nextWs = { ...workspace, tree: nextTree };
-    persistWorkspace(nextWs);
+    const nextWs = workspaceRef.current;
+    if (!nextWs) return;
     setSelectedNodeId(id);
     const segments = resolveNodeFolderSegments(nextWs, id);
     if (segments.length > 0) {
@@ -1000,12 +1469,14 @@ export function App() {
       autoMatch?: ClassAutoMatchRule | null;
     }
   ) => {
-    if (!workspace) return;
-    const nextTree = updateClassNode(workspace.tree, nodeId, patch);
-    const nextWs = { ...workspace, tree: nextTree };
-    persistWorkspace(nextWs);
-    if (selectedNodeId) {
-      const selectedPath = findNodePath(nextTree, selectedNodeId);
+    if (!workspaceRef.current) return;
+    persistWorkspace((prev) => {
+      const nextTree = updateClassNode(prev.tree, nodeId, patch);
+      return { ...prev, tree: nextTree };
+    });
+    const nextWs = workspaceRef.current;
+    if (nextWs && selectedNodeId) {
+      const selectedPath = findNodePath(nextWs.tree, selectedNodeId);
       if (selectedPath?.some((n) => n.id === nodeId)) {
         const segments = resolveNodeFolderSegments(nextWs, selectedNodeId);
         if (segments.length > 0) {
@@ -1016,12 +1487,14 @@ export function App() {
   };
 
   const handleDeleteNode = (nodeId: string) => {
-    if (!workspace) return;
-    const nextTree = deleteClassNode(workspace.tree, nodeId);
-    const nextWs = { ...workspace, tree: nextTree };
-    persistWorkspace(nextWs);
-    if (selectedNodeId && !findNodePath(nextTree, selectedNodeId)) {
-      const flat = flattenTree(nextTree, workspace.codeSeparator);
+    if (!workspaceRef.current) return;
+    persistWorkspace((prev) => {
+      const nextTree = deleteClassNode(prev.tree, nodeId);
+      return { ...prev, tree: nextTree };
+    });
+    const nextWs = workspaceRef.current;
+    if (nextWs && selectedNodeId && !findNodePath(nextWs.tree, selectedNodeId)) {
+      const flat = flattenTree(nextWs.tree, nextWs.codeSeparator);
       const fallbackId = flat.length > 0 ? flat[0].node.id : null;
       setSelectedNodeId(fallbackId);
       if (fallbackId) {
@@ -1038,18 +1511,22 @@ export function App() {
     targetParentId: string | null,
     position: TreeDropPosition
   ) => {
-    if (!workspace) return;
-    const nextTree = moveClassNode(
-      workspace.tree,
-      sourceNodeId,
-      targetParentId,
-      position,
-      workspace.defaultSchemaId
-    );
-    if (nextTree === workspace.tree) return;
-    const nextWs = { ...workspace, tree: nextTree };
-    persistWorkspace(nextWs);
-    if (selectedNodeId === sourceNodeId) {
+    if (!workspaceRef.current) return;
+    let didMove = false;
+    persistWorkspace((prev) => {
+      const nextTree = moveClassNode(
+        prev.tree,
+        sourceNodeId,
+        targetParentId,
+        position,
+        prev.defaultSchemaId
+      );
+      if (nextTree === prev.tree) return prev;
+      didMove = true;
+      return { ...prev, tree: nextTree };
+    });
+    const nextWs = workspaceRef.current;
+    if (didMove && nextWs && selectedNodeId === sourceNodeId) {
       const segments = resolveNodeFolderSegments(nextWs, sourceNodeId);
       if (segments.length > 0) {
         setExplorerRelDir(segments.join('/'));
@@ -1148,9 +1625,9 @@ export function App() {
     ) => {
       if (stats.length === 0) return;
       const prev = stagedFilesRef.current;
-      const existingPaths = new Set(prev.map((f) => f.sourcePath.toLowerCase()));
+      const existingPaths = new Set(prev.map((f) => toOsPathKey(f.sourcePath)));
       const additions: StagedFile[] = stats
-        .filter((s) => !existingPaths.has(s.sourcePath.toLowerCase()))
+        .filter((s) => !existingPaths.has(toOsPathKey(s.sourcePath)))
         .map((s) => ({
           id: crypto.randomUUID(),
           sourcePath: s.sourcePath,
@@ -1165,6 +1642,9 @@ export function App() {
       const next = [...prev, ...additions];
       stagedFilesRef.current = next;
       setStagedFiles(next);
+      if (!activeDeckFileIdRef.current) {
+        setActiveDeckFileId(additions[0].id);
+      }
     },
     []
   );
@@ -1194,7 +1674,7 @@ export function App() {
       );
       const finalizedEntries = await loadFinalizedDir(startWs, targetRelDir);
       const latestWs = workspaceRef.current;
-      if (!latestWs || latestWs.rootPath !== startWs.rootPath) return false;
+      if (!isSameWorkspaceBase(latestWs, startWs) || !latestWs) return false;
 
       const freshClaimable = claimable.filter(
         (f) => !virtualDraftRef.current.files.some((vf) => vf.id === f.id)
@@ -1232,14 +1712,15 @@ export function App() {
   };
 
   const assignFilesToNode = async (filesToAssign: StagedFile[], targetNodeId: string) => {
-    if (!workspace || filesToAssign.length === 0) return;
-    const nodePath = findNodePath(workspace.tree, targetNodeId);
+    const curWs = workspaceRef.current;
+    if (!curWs || filesToAssign.length === 0) return;
+    const nodePath = findNodePath(curWs.tree, targetNodeId);
     if (nodePath && nodePath.length > 0) {
-      const fileInfo = resolveEffectiveFileBlocks(workspace, nodePath);
+      const fileInfo = resolveEffectiveFileBlocks(curWs, nodePath);
       const promptFields = getLevelFieldBlocks(fileInfo.blocks);
       if (promptFields.length > 0) {
         const targetRelDir = normalizeRel(
-          resolveNodeFolderSegments(workspace, targetNodeId).join('/')
+          resolveNodeFolderSegments(curWs, targetNodeId).join('/')
         );
         setPendingPromptQueue((prev) => [
           ...prev,
@@ -1307,7 +1788,7 @@ export function App() {
     let routedCount = 0;
     let routedClassCount = 0;
     for (const grp of immediateGroups) {
-      if (workspaceRef.current?.rootPath !== startWs.rootPath) return;
+      if (!isSameWorkspaceBase(workspaceRef.current, startWs)) return;
       const ok = await commitAssignFilesToNode(grp.files, grp.targetNodeId);
       if (ok) {
         routedCount += grp.files.length;
@@ -1315,7 +1796,7 @@ export function App() {
       }
     }
 
-    if (workspaceRef.current?.rootPath !== startWs.rootPath) return;
+    if (!isSameWorkspaceBase(workspaceRef.current, startWs)) return;
 
     if (promptBatches.length > 0) {
       setPendingPromptQueue((prev) => [...prev, ...promptBatches]);
@@ -1335,9 +1816,21 @@ export function App() {
   };
 
   const handleDropOsFilesIntoQueue = async (fileList: FileList) => {
+    const startWs = workspaceRef.current;
+    if (!startWs) return;
+    const droppedCount = fileList.length;
     try {
       const stats = await extractDroppedStats(fileList);
-      if (!stats) return;
+      if (!isSameWorkspaceBase(workspaceRef.current, startWs)) return;
+      if (!stats) {
+        if (droppedCount > 0) {
+          setBanner({
+            type: 'error',
+            text: 'No local readable files found in the dropped item(s) (UNC network paths and empty folders are skipped).',
+          });
+        }
+        return;
+      }
       appendStagedStats(stats);
       setMainView('stage');
     } catch (err) {
@@ -1349,9 +1842,23 @@ export function App() {
   };
 
   const handleDropOsFilesOnNode = async (nodeId: string, fileList: FileList) => {
+    const startWs = workspaceRef.current;
+    if (!startWs) return;
+    const droppedCount = fileList.length;
     try {
       const stats = await extractDroppedStats(fileList);
-      if (!stats) return;
+      const latestWs = workspaceRef.current;
+      if (!latestWs || !isSameWorkspaceBase(latestWs, startWs)) return;
+      if (!stats) {
+        if (droppedCount > 0) {
+          setBanner({
+            type: 'error',
+            text: 'No local readable files found in the dropped item(s) (UNC network paths and empty folders are skipped).',
+          });
+        }
+        return;
+      }
+      if (!findNodePath(latestWs.tree, nodeId)) return;
       const tempFiles: StagedFile[] = stats.map((s) => ({
         id: crypto.randomUUID(),
         sourcePath: s.sourcePath,
@@ -1375,13 +1882,25 @@ export function App() {
     targetRelDir: string,
     fileList: FileList
   ) => {
-    if (!workspace) return;
+    const startWs = workspaceRef.current;
+    if (!startWs) return;
+    const droppedCount = fileList.length;
     setBanner(null);
     try {
       const stats = await extractDroppedStats(fileList);
-      if (!stats || stats.length === 0) return;
+      const latestWs = workspaceRef.current;
+      if (!latestWs || !isSameWorkspaceBase(latestWs, startWs)) return;
+      if (!stats || stats.length === 0) {
+        if (droppedCount > 0) {
+          setBanner({
+            type: 'error',
+            text: 'No local readable files found in the dropped item(s) (UNC network paths and empty folders are skipped).',
+          });
+        }
+        return;
+      }
 
-      const matchedNodeId = findNodeIdByFolderRel(workspace, targetRelDir);
+      const matchedNodeId = findNodeIdByFolderRel(latestWs, targetRelDir);
       const tempFiles: StagedFile[] = stats.map((s) => ({
         id: crypto.randomUUID(),
         sourcePath: s.sourcePath,
@@ -1398,9 +1917,8 @@ export function App() {
         return;
       }
 
-      const startRoot = workspace.rootPath;
       const finalizedNames = await ensureFinalizedNames(targetRelDir);
-      if (workspaceRef.current?.rootPath !== startRoot) return;
+      if (!isSameWorkspaceBase(workspaceRef.current, startWs)) return;
       const { nextState, stagedCount } = stageFilesIntoCustomVirtualDir(
         virtualDraftRef.current,
         tempFiles,
@@ -1411,7 +1929,7 @@ export function App() {
       setExplorerRelDir(targetRelDir);
       setBanner({
         type: 'success',
-        text: `Added ${stagedCount} file(s) into "${targetRelDir || workspace.baseFolderName}" (virtual preview).`,
+        text: `Added ${stagedCount} file(s) into "${targetRelDir || latestWs.baseFolderName}" (virtual preview).`,
       });
     } catch (err) {
       setBanner({
@@ -1452,7 +1970,8 @@ export function App() {
   };
 
   const ensureFinalizedNames = async (relDir: string): Promise<string[]> => {
-    if (!workspace) return [];
+    const curWs = workspaceRef.current;
+    if (!curWs) return [];
     const cleanLower = normalizeRel(relDir).toLowerCase();
     const cached = Object.prototype.hasOwnProperty.call(
       finalizedCacheRef.current,
@@ -1461,7 +1980,7 @@ export function App() {
       ? finalizedCacheRef.current[cleanLower]
       : undefined;
     if (cached) return cached.map((e) => e.name);
-    const loaded = await loadFinalizedDir(workspace, relDir);
+    const loaded = await loadFinalizedDir(curWs, relDir);
     return loaded.map((e) => e.name);
   };
 
@@ -1474,12 +1993,12 @@ export function App() {
     parentRelDir: string,
     folderName: string
   ) => {
-    const startRoot = workspaceRef.current?.rootPath;
-    if (!startRoot) return;
+    const startWs = workspaceRef.current;
+    if (!startWs) return;
     setBanner(null);
     try {
       const siblingNames = await ensureFinalizedNames(parentRelDir);
-      if (workspaceRef.current?.rootPath !== startRoot) return;
+      if (!isSameWorkspaceBase(workspaceRef.current, startWs)) return;
       const { nextState } = virtualCreateFolder(
         virtualDraftRef.current,
         parentRelDir,
@@ -1499,12 +2018,12 @@ export function App() {
     relPath: string,
     newName: string
   ): Promise<string | boolean> => {
-    const startRoot = workspaceRef.current?.rootPath;
-    if (!startRoot) return false;
+    const startWs = workspaceRef.current;
+    if (!startWs) return false;
     setBanner(null);
     try {
       const siblingNames = await ensureFinalizedNames(parentRelOf(relPath));
-      if (workspaceRef.current?.rootPath !== startRoot) return false;
+      if (!isSameWorkspaceBase(workspaceRef.current, startWs)) return false;
       const { nextState, renamedRel } = virtualRenameItem(
         virtualDraftRef.current,
         relPath,
@@ -1526,12 +2045,12 @@ export function App() {
     relPaths: string[],
     destRelDir: string
   ): Promise<boolean> => {
-    const startRoot = workspaceRef.current?.rootPath;
-    if (!startRoot) return false;
+    const startWs = workspaceRef.current;
+    if (!startWs) return false;
     setBanner(null);
     try {
       const destNames = await ensureFinalizedNames(destRelDir);
-      if (workspaceRef.current?.rootPath !== startRoot) return false;
+      if (!isSameWorkspaceBase(workspaceRef.current, startWs)) return false;
       const nextState = virtualMoveItems(
         virtualDraftRef.current,
         relPaths,
@@ -1555,7 +2074,7 @@ export function App() {
     setBanner(null);
     try {
       const destNames = await ensureFinalizedNames(destRelDir);
-      if (workspaceRef.current?.rootPath !== startWs.rootPath) return;
+      if (!isSameWorkspaceBase(workspaceRef.current, startWs)) return;
       const copyInputs: VirtualCopySourceItem[] = await Promise.all(
         items.map(async (entry): Promise<VirtualCopySourceItem> => {
           if (entry.isDir) {
@@ -1580,7 +2099,7 @@ export function App() {
           };
         })
       );
-      if (workspaceRef.current?.rootPath !== startWs.rootPath) return;
+      if (!isSameWorkspaceBase(workspaceRef.current, startWs)) return;
 
       const nextState = virtualCopyItems(
         virtualDraftRef.current,
@@ -1658,11 +2177,19 @@ export function App() {
 
   const handleFinalize = async () => {
     const startWs = workspaceRef.current;
-    if (!startWs || isBusyRef.current || isUndoingRef.current) return;
+    if (
+      !startWs ||
+      isBusyRef.current ||
+      isUndoingRef.current ||
+      isBaseActionBusyRef.current
+    ) {
+      return;
+    }
     isBusyRef.current = true;
     setIsBusy(true);
     setBanner(null);
     setSkippedReport(null);
+    let calledMutationIpc = false;
     try {
       if (saveWsTimerRef.current !== null) {
         window.clearTimeout(saveWsTimerRef.current);
@@ -1682,10 +2209,11 @@ export function App() {
         pendingDraftSaveRef.current = null;
         await window.referencerApi.saveDraftState(
           pendingDraft.rootPath,
-          pendingDraft.draft
+          pendingDraft.draft,
+          pendingDraft.baseId
         );
       }
-      if (workspaceRef.current?.rootPath !== startWs.rootPath) return;
+      if (!isSameWorkspaceBase(workspaceRef.current, startWs)) return;
 
       const payload = buildFinalizePayload(virtualDraftRef.current);
       setFinalizeProgress({
@@ -1694,12 +2222,13 @@ export function App() {
         currentFile: '',
       });
 
+      calledMutationIpc = true;
       const { batch, skipped } = await window.referencerApi.finalizeVirtualDraft(
         startWs,
         mode,
         payload
       );
-      if (workspaceRef.current?.rootPath !== startWs.rootPath) return;
+      if (!isSameWorkspaceBase(workspaceRef.current, startWs)) return;
 
       const nextSynced: Record<string, string> = {};
       for (const { node } of flattenTree(startWs.tree, startWs.codeSeparator)) {
@@ -1732,16 +2261,16 @@ export function App() {
         applyDraftMutation({ syncedClassDirs: nextSynced, dirs: [], files: [] });
       }
 
-      finalizedCacheKeyRef.current = `${startWs.rootPath}::${startWs.baseFolderName ?? ''}`;
+      finalizedCacheKeyRef.current = getFinalizedOwnerKey(startWs);
       invalidatePreviews();
       finalizedCacheRef.current = {};
       setFinalizedCache({});
       setExplorerRelDir('');
       const [, hist] = await Promise.all([
         loadFinalizedDir(startWs, '', true),
-        window.referencerApi.listHistory(startWs.rootPath),
+        window.referencerApi.listHistory(startWs.rootPath, startWs.activeBaseId),
       ]);
-      if (workspaceRef.current?.rootPath !== startWs.rootPath) return;
+      if (!isSameWorkspaceBase(workspaceRef.current, startWs)) return;
       setHistory(hist);
       if (batch) {
         setBanner({
@@ -1755,6 +2284,9 @@ export function App() {
         });
       }
     } catch (err) {
+      if (calledMutationIpc) {
+        invalidatePreviews();
+      }
       setBanner({
         type: 'error',
         text: err instanceof Error ? err.message : 'Failed to finalize Base Folder.',
@@ -1768,24 +2300,40 @@ export function App() {
 
   const handleUndoBatch = async (batchId: string) => {
     const startWs = workspaceRef.current;
-    if (!startWs || isBusyRef.current || isUndoingRef.current) return;
+    if (
+      !startWs ||
+      isBusyRef.current ||
+      isUndoingRef.current ||
+      isBaseActionBusyRef.current
+    ) {
+      return;
+    }
     isUndoingRef.current = true;
     setIsUndoingId(batchId);
     setBanner(null);
+    let calledMutationIpc = false;
     try {
-      const updated = await window.referencerApi.undoBatch(startWs.rootPath, batchId);
-      if (workspaceRef.current?.rootPath !== startWs.rootPath) return;
+      calledMutationIpc = true;
+      const updated = await window.referencerApi.undoBatch(
+        startWs.rootPath,
+        batchId,
+        startWs.activeBaseId
+      );
+      if (!isSameWorkspaceBase(workspaceRef.current, startWs)) return;
       setHistory(updated);
       invalidatePreviews();
       finalizedCacheRef.current = {};
       setFinalizedCache({});
       await loadFinalizedDir(startWs, explorerRelDir, true);
-      if (workspaceRef.current?.rootPath !== startWs.rootPath) return;
+      if (!isSameWorkspaceBase(workspaceRef.current, startWs)) return;
       setBanner({
         type: 'success',
         text: 'Batch reverted cleanly. Original filenames and locations restored.',
       });
     } catch (err) {
+      if (calledMutationIpc) {
+        invalidatePreviews();
+      }
       setBanner({
         type: 'error',
         text: err instanceof Error ? err.message : 'Failed to undo batch.',
@@ -1798,7 +2346,7 @@ export function App() {
 
   const explorerListing = useMemo(() => {
     if (!workspace?.baseFolderName) return null;
-    const ownerKey = `${workspace.rootPath}::${workspace.baseFolderName}`;
+    const ownerKey = getFinalizedOwnerKey(workspace);
     const cleanLower = normalizeRel(explorerRelDir).toLowerCase();
     const finalizedEntries =
       finalizedCacheKeyRef.current === ownerKey &&
@@ -1813,6 +2361,7 @@ export function App() {
     );
   }, [
     workspace?.rootPath,
+    workspace?.activeBaseId,
     workspace?.baseFolderName,
     virtualDraft,
     explorerRelDir,
@@ -1830,10 +2379,10 @@ export function App() {
   }, [stagedFiles]);
 
   const closeWorkspaceToWelcome = () => {
-    if (isBusyRef.current || isUndoingRef.current) return;
+    if (isBusyRef.current || isUndoingRef.current || isBaseActionBusyRef.current) return;
     void flushPendingSaves();
     openWsReqIdRef.current += 1;
-    draftLoadedRootRef.current = null;
+    draftLoadedOwnerRef.current = null;
     finalizedCacheKeyRef.current = '';
     invalidatePreviews();
     finalizedCacheRef.current = {};
@@ -1850,6 +2399,7 @@ export function App() {
     setPendingPromptQueue([]);
     setIsHistoryOpen(false);
     setIsSettingsOpen(false);
+    setIsNewBaseModalOpen(false);
     setIsStagePreviewExpanded(false);
     setSkippedReport(null);
     setImportScanned(null);
@@ -1859,19 +2409,43 @@ export function App() {
     setWorkspace(null);
   };
 
-  const handleStartImportProgress = async () => {
+  const handleStartImportProgress = async (
+    launchMode: ImportModalLaunchMode = 'org-root',
+    baseTarget: ImportBaseTargetMode = 'current'
+  ) => {
     const startWs = workspaceRef.current;
-    if (!startWs || !startWs.baseFolderName || isBusyRef.current) return;
+    if (
+      !startWs ||
+      !startWs.baseFolderName ||
+      isBusyRef.current ||
+      isUndoingRef.current ||
+      isBaseActionBusyRef.current
+    ) {
+      return;
+    }
     setBanner(null);
     try {
       const scanned = await window.referencerApi.pickAndScanImportFolder();
       if (!scanned) return;
-      if (workspaceRef.current?.rootPath !== startWs.rootPath) return;
-
-      const subtree = await window.referencerApi.listFinalizedSubtree(startWs, '');
       if (
-        workspaceRef.current?.rootPath !== startWs.rootPath ||
-        workspaceRef.current?.baseFolderName !== startWs.baseFolderName
+        !isSameWorkspaceBase(workspaceRef.current, startWs) ||
+        isBusyRef.current ||
+        isUndoingRef.current ||
+        isBaseActionBusyRef.current
+      ) {
+        return;
+      }
+
+      const subtree =
+        baseTarget === 'new-base'
+          ? { dirs: [], files: [] }
+          : await window.referencerApi.listFinalizedSubtree(startWs, '');
+      if (
+        !isSameWorkspaceBase(workspaceRef.current, startWs) ||
+        workspaceRef.current?.baseFolderName !== startWs.baseFolderName ||
+        isBusyRef.current ||
+        isUndoingRef.current ||
+        isBaseActionBusyRef.current
       ) {
         return;
       }
@@ -1915,11 +2489,12 @@ export function App() {
         });
       }
 
-      const ownerKey = `${startWs.rootPath}::${startWs.baseFolderName}`;
+      const ownerKey = getFinalizedOwnerKey(startWs);
       finalizedCacheKeyRef.current = ownerKey;
       finalizedCacheRef.current = byDir;
       setFinalizedCache(byDir);
 
+      setImportLaunchConfig({ mode: launchMode, baseTarget });
       setImportScanned(scanned);
     } catch (err) {
       setBanner({
@@ -1932,9 +2507,111 @@ export function App() {
     }
   };
 
-  const handleConfirmImport = (result: ApplyImportMergeResult) => {
+  const handleConfirmImport = async (
+    result: ApplyImportMergeResult,
+    createNewBaseFolderName?: string
+  ) => {
+    const currentWs = workspaceRef.current;
+    if (
+      !currentWs ||
+      isBusyRef.current ||
+      isUndoingRef.current ||
+      isBaseActionBusyRef.current
+    ) {
+      setBanner({
+        type: 'error',
+        text: 'Cannot apply import while Finalize, Undo, or Base Folder change is running.',
+      });
+      return;
+    }
     const currentScanned = importScanned;
     setImportScanned(null);
+
+    if (createNewBaseFolderName) {
+      const reqId = ++openWsReqIdRef.current;
+      isBaseActionBusyRef.current = true;
+      setIsBaseActionBusy(true);
+      invalidatePreviews();
+      try {
+        await flushPendingSaves();
+        if (openWsReqIdRef.current !== reqId) return;
+        draftLoadedOwnerRef.current = null;
+
+        const createdWs = await window.referencerApi.createBaseFolder(
+          currentWs.rootPath,
+          createNewBaseFolderName
+        );
+        if (openWsReqIdRef.current !== reqId) return;
+
+        const mergedWs: WorkspaceConfig = {
+          ...createdWs,
+          schemas: result.nextWorkspace.schemas,
+          defaultSchemaId: result.nextWorkspace.defaultSchemaId,
+          codeSeparator: result.nextWorkspace.codeSeparator,
+          tree: result.nextWorkspace.tree,
+        };
+        const nextDraftWithDeck: VirtualDraftState = {
+          ...result.nextDraft,
+          deckFiles: result.addedDeckFiles,
+        };
+
+        await Promise.all([
+          window.referencerApi.saveWorkspace(mergedWs),
+          window.referencerApi.saveDraftState(
+            mergedWs.rootPath,
+            nextDraftWithDeck,
+            mergedWs.activeBaseId
+          ),
+        ]);
+        if (openWsReqIdRef.current !== reqId) return;
+
+        const applied = await applyLoadedWorkspaceSession(
+          mergedWs,
+          nextDraftWithDeck,
+          [],
+          reqId,
+          {
+            nextMainView:
+              result.addedDeckFiles.length > 0 ? 'stage' : 'explorer',
+          }
+        );
+        if (!applied) return;
+
+        const s = result.appliedSummary;
+        const classTouchCount =
+          s.addedClassCount + s.mergedClassCount + s.reindexedClassCount;
+        setBanner({
+          type: 'success',
+          text: `Created Base Folder "${mergedWs.baseFolderName}" with ${classTouchCount} class(es), ${s.stagedFileCount} referenced file(s), and ${s.addedDeckFileCount} item(s) in File Deck.`,
+        });
+
+        const scanIssues = currentScanned?.scanIssues ?? [];
+        if (scanIssues.length > 0 || result.postIssues.length > 0) {
+          setPostImportReport({
+            summary: s,
+            scanIssues,
+            postIssues: result.postIssues,
+          });
+        }
+      } catch (err) {
+        if (openWsReqIdRef.current !== reqId) return;
+        if (workspaceRef.current) {
+          draftLoadedOwnerRef.current = getBaseOwnerKey(workspaceRef.current);
+        }
+        setBanner({
+          type: 'error',
+          text:
+            err instanceof Error
+              ? err.message
+              : 'Failed to create Base Folder from import.',
+        });
+      } finally {
+        isBaseActionBusyRef.current = false;
+        setIsBaseActionBusy(false);
+      }
+      return;
+    }
+
     persistWorkspace(result.nextWorkspace, true);
     applyDraftMutation(result.nextDraft);
 
@@ -2088,14 +2765,21 @@ export function App() {
       mode={mode}
       stagedCount={stagedFiles.length}
       hasDraftFiles={hasDraftFilesInExplorer}
-      isBusy={isBusy || isUndoingId !== null}
+      isBusy={isBusy || isUndoingId !== null || isBaseActionBusy}
       isStagePreviewCollapsed={isStagePreviewCollapsed}
       onOpenWorkspace={() => void handlePickWorkspace()}
       onCloseWorkspace={closeWorkspaceToWelcome}
       onPickFiles={() => void handlePickFiles()}
       onPickFolders={() => void handlePickFolders()}
-      onImportProgress={() => void handleStartImportProgress()}
+      onImportProgress={() => void handleStartImportProgress('org-root', 'current')}
+      onImportFolderAsClass={() =>
+        void handleStartImportProgress('single-branch', 'current')
+      }
+      onImportAsBaseFolder={() =>
+        void handleStartImportProgress('org-root', 'new-base')
+      }
       onOpenBaseFolder={() => void handleOpenBaseFolder()}
+      onNewBaseFolder={() => setIsNewBaseModalOpen(true)}
       onExportIndex={(fmt) => void handleExportIndex(fmt)}
       onFinalize={() => void handleFinalize()}
       onSetMode={setMode}
@@ -2118,6 +2802,7 @@ export function App() {
         else setMainView(view);
       }}
       onToggleStagePreview={() => setIsStagePreviewCollapsed((v) => !v)}
+      onFocusPreview={focusPreviewPane}
       onResetLayout={() =>
         setPaneWidthsByView((prev) => ({
           ...prev,
@@ -2182,7 +2867,7 @@ export function App() {
 
   const sharedExplorerProps = {
     mode,
-    isBusy: isBusy || isUndoingId !== null,
+    isBusy: isBusy || isUndoingId !== null || isBaseActionBusy,
     duplicatesByRel,
     onCreateFolder: handleExplorerCreateFolder,
     onRename: handleExplorerRename,
@@ -2238,7 +2923,7 @@ export function App() {
       }
       preview={activeDeckFile ? stagePreviewState.result : null}
       detailMode={stagePreviewDetailMode}
-      onChangeDetailMode={setStagePreviewDetailMode}
+      onChangeDetailMode={handleChangeStagePreviewDetailMode}
       loading={activeDeckFile ? stagePreviewState.loading : false}
       error={activeDeckFile ? stagePreviewState.error : null}
       canRename={Boolean(activeDeckFile)}
@@ -2277,19 +2962,29 @@ export function App() {
       {/* Top Toolbar */}
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 bg-slate-900/90 px-4 py-2">
         <div className="flex min-w-0 items-center gap-3">
-          <div className="flex min-w-0 items-center gap-1.5 rounded-md border border-slate-800 bg-slate-950 px-2.5 py-1">
-            <span
-              className="truncate font-mono text-xs text-slate-300"
-              title={`${workspace.rootPath}\\${workspace.baseFolderName}`}
-            >
-              {workspace.rootPath}\<strong className="text-indigo-300">{workspace.baseFolderName}</strong>
-            </span>
+          <div className="flex min-w-0 items-center gap-1 rounded-md border border-slate-800 bg-slate-950 px-1.5 py-0.5">
+            <BaseFolderSwitcher
+              rootPath={workspace.rootPath}
+              activeBaseId={workspace.activeBaseId}
+              baseFolderName={workspace.baseFolderName}
+              baseProfiles={workspace.baseProfiles}
+              disabled={isBusy || isUndoingId !== null || isBaseActionBusy}
+              onSwitchBase={(baseId) => void handleSwitchBaseFolder(baseId)}
+              onOpenNewBase={() => setIsNewBaseModalOpen(true)}
+              onImportAsBase={() =>
+                void handleStartImportProgress('org-root', 'new-base')
+              }
+              onOpenManageBases={() => {
+                setSettingsBaseDraft(workspace.baseFolderName ?? 'Vault');
+                setIsSettingsOpen(true);
+              }}
+            />
             <button
               type="button"
               onClick={() => void handleOpenBaseFolder()}
               data-keytip="O"
               data-keytip-label="Open Base Folder"
-              className="text-slate-400 hover:text-indigo-300"
+              className="shrink-0 rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-indigo-300"
               title="Open Base Folder in Windows Explorer"
             >
               <ExternalLink className="h-3.5 w-3.5" />
@@ -2298,7 +2993,7 @@ export function App() {
 
           <button
             type="button"
-            disabled={isBusy || isUndoingId !== null}
+            disabled={isBusy || isUndoingId !== null || isBaseActionBusy}
             onClick={handlePickWorkspace}
             data-keytip="W"
             data-keytip-label="Switch Workspace"
@@ -2379,7 +3074,7 @@ export function App() {
           style={{ width: `${paneWidths.left}%` }}
         >
           <ClassTree
-            key={workspace.rootPath}
+            key={getBaseOwnerKey(workspace)}
             workspace={workspace}
             selectedNodeId={selectedNodeId}
             stagedCountsByNode={stagedCountsByNode}
@@ -2395,7 +3090,14 @@ export function App() {
               await assignFilesToNode(matching, nodeId);
             }}
             onOpenSchemaBuilder={handleOpenSchemaInMain}
-            onImportProgress={() => void handleStartImportProgress()}
+            onImportProgress={() => void handleStartImportProgress('org-root', 'current')}
+            onImportFolderAsClass={() =>
+              void handleStartImportProgress('single-branch', 'current')
+            }
+            onImportAsBaseFolder={() =>
+              void handleStartImportProgress('org-root', 'new-base')
+            }
+            isBusy={isBusy || isUndoingId !== null || isBaseActionBusy}
           />
         </div>
 
@@ -2478,7 +3180,7 @@ export function App() {
 
           {mainView === 'stage' && (
             <StagingQueue
-              key={workspace.rootPath}
+              key={getBaseOwnerKey(workspace)}
               workspace={workspace}
               virtualDraft={virtualDraft}
               finalizedNamesByDir={finalizedNamesByDir}
@@ -2488,7 +3190,6 @@ export function App() {
               activePreviewFileId={activeDeckFile?.id ?? null}
               onSelectPreviewFile={(file) => {
                 setActiveDeckFileId(file.id);
-                setIsStagePreviewCollapsed(false);
               }}
               onOpenFile={(file) => {
                 void openExplorerItemSafely(
@@ -2500,7 +3201,7 @@ export function App() {
               }}
               onPickFiles={handlePickFiles}
               onPickFolders={handlePickFolders}
-              onImportProgress={() => void handleStartImportProgress()}
+              onImportProgress={() => void handleStartImportProgress('org-root', 'current')}
               onDropFiles={handleDropOsFilesIntoQueue}
               onBulkAssignTarget={async (stagedIds, targetNodeId) => {
                 const idSet = new Set(stagedIds);
@@ -2561,10 +3262,12 @@ export function App() {
 
           {mainView === 'schema' && (
             <SchemaBuilder
+              key={getBaseOwnerKey(workspace)}
               workspace={workspace}
               selectedNodeId={selectedNodeId}
               activeSchemaId={currentSchemaId}
               builderMode={schemaBuilderMode}
+              sampleOrigName={schemaSampleOrigName}
               onChangeBuilderMode={setSchemaBuilderMode}
               onSelectNode={handleSelectTreeNode}
               onSelectSchema={setActiveSchemaId}
@@ -2580,7 +3283,7 @@ export function App() {
           >
             <FileExplorer
               {...sharedExplorerProps}
-              workspaceKey={`${workspace.rootPath}::${workspace.baseFolderName ?? ''}`}
+              workspaceKey={getFinalizedOwnerKey(workspace)}
               previewEpoch={previewEpoch}
               isActive={mainView === 'explorer'}
               listing={explorerListing}
@@ -2640,10 +3343,13 @@ export function App() {
           >
             {mainView === 'schema' && (
               <SchemaPreviewPane
+                key={getBaseOwnerKey(workspace)}
                 workspace={workspace}
                 selectedNodeId={selectedNodeId}
                 activeSchemaId={currentSchemaId}
                 builderMode={schemaBuilderMode}
+                sampleOrigName={schemaSampleOrigName}
+                onChangeSampleOrigName={setSchemaSampleOrigName}
                 onSelectNode={handleSelectTreeNode}
                 onSaveSchemas={handleSaveSchemas}
               />
@@ -2721,22 +3427,41 @@ export function App() {
         isOpen={isSettingsOpen}
         workspace={workspace}
         baseDraft={settingsBaseDraft}
+        isBaseBusy={isBusy || isUndoingId !== null || isBaseActionBusy}
         onChangeBaseDraft={setSettingsBaseDraft}
         onPersistWorkspace={persistWorkspace}
+        onSwitchBaseFolder={handleSwitchBaseFolder}
+        onDeleteBaseFolder={handleDeleteBaseFolder}
+        onOpenNewBaseModal={() => setIsNewBaseModalOpen(true)}
         onClose={() => setIsSettingsOpen(false)}
+      />
+
+      <NewBaseFolderModal
+        isOpen={isNewBaseModalOpen}
+        workspace={workspace}
+        isBusy={isBusy || isUndoingId !== null || isBaseActionBusy}
+        onCreate={handleCreateNewBaseFolder}
+        onImportAsBase={() =>
+          void handleStartImportProgress('org-root', 'new-base')
+        }
+        onClose={() => setIsNewBaseModalOpen(false)}
       />
 
       {importScanned && (
         <ImportProgressModal
-          key={importScanned.root.absPath}
+          key={`${importScanned.root.absPath}::${importLaunchConfig.mode}::${importLaunchConfig.baseTarget}`}
           isOpen
           scanned={importScanned}
           workspace={workspace}
           virtualDraft={virtualDraft}
           finalizedEntriesByDir={finalizedCache}
           existingDeckPaths={stagedFiles.map((f) => f.sourcePath)}
+          initialMode={importLaunchConfig.mode}
+          initialBaseTarget={importLaunchConfig.baseTarget}
           onCancel={() => setImportScanned(null)}
-          onConfirm={handleConfirmImport}
+          onConfirm={(result, newBaseName) =>
+            void handleConfirmImport(result, newBaseName)
+          }
         />
       )}
 

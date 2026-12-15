@@ -927,8 +927,19 @@ export function StagingQueue({
   useEffect(() => {
     if (!openAltMenuFileId) return;
     const onClose = () => setOpenAltMenuFileId(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenAltMenuFileId(null);
+      }
+    };
     window.addEventListener('click', onClose);
-    return () => window.removeEventListener('click', onClose);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('click', onClose);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
   }, [openAltMenuFileId]);
 
   useEffect(() => {
@@ -943,6 +954,8 @@ export function StagingQueue({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         setIsSmartConfigOpen(false);
       }
     };
@@ -1010,11 +1023,11 @@ export function StagingQueue({
             <button
               type="button"
               onClick={onImportProgress}
-              title="Import existing folder structure and files..."
+              title="Merge an existing Base Folder into the current Base Folder..."
               className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800"
             >
               <FolderInput className="h-3.5 w-3.5 text-indigo-400" />
-              Import Folder Progress
+              Merge Base Folder
             </button>
           )}
         </div>
@@ -1195,6 +1208,7 @@ export function StagingQueue({
                 {isSmartConfigOpen &&
                   (onUpdateSmartNameConfig || onUpdateFileSmartNameConfigs) && (
                   <div
+                    role="menu"
                     data-keytip-modal="true"
                     className="absolute top-full right-0 z-40 mt-1.5 w-80 rounded-xl border border-slate-700/90 bg-slate-950 p-3 shadow-2xl"
                   >
@@ -1592,7 +1606,7 @@ export function StagingQueue({
                   className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/40 bg-indigo-500/10 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/20"
                 >
                   <FolderInput className="h-3.5 w-3.5 text-indigo-400" />
-                  Import Folder Progress
+                  Merge Base Folder
                 </button>
               )}
             </div>
@@ -1891,6 +1905,7 @@ export function StagingQueue({
 
                             {isAltOpen && (
                               <div
+                                role="menu"
                                 onClick={(e) => e.stopPropagation()}
                                 className="absolute top-full left-0 z-40 mt-1 w-64 rounded-lg border border-slate-700 bg-slate-900 p-1 text-[11px] text-slate-200 shadow-2xl"
                               >
@@ -2047,6 +2062,12 @@ export function StagingQueue({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
+                      setSelectedIds((prev) => {
+                        if (!prev.has(file.id)) return prev;
+                        const next = new Set(prev);
+                        next.delete(file.id);
+                        return next;
+                      });
                       onRemoveItems([file.id]);
                     }}
                     className="shrink-0 rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
@@ -2179,8 +2200,6 @@ export function StagingQueue({
             const approved = confirmModalItems
               .filter((it) => it.checked)
               .map((it) => {
-                const rawBaselineOrig =
-                  it.suggestion.cleanedOrig ?? it.file.originalName;
                 const chosenOrig =
                   it.useSmartName && it.customStem.trim()
                     ? it.customStem.trim()
@@ -2188,7 +2207,7 @@ export function StagingQueue({
                 return {
                   fileId: it.file.id,
                   targetNodeId: it.suggestion.nodeId,
-                  ...(chosenOrig && chosenOrig !== rawBaselineOrig
+                  ...(chosenOrig && chosenOrig !== it.file.originalName
                     ? { nextOriginalName: chosenOrig }
                     : {}),
                 };

@@ -101,7 +101,7 @@ export function resolveNodeFolderSegments(
         index: node.index,
         name: node.name,
       });
-    } else if (schema || node.customFolderBlocks) {
+    } else if (schema || (node.customFolderBlocks && node.customFolderBlocks.length > 0)) {
       segName = renderFolderNameFromSchema(
         schema ?? workspace.schemas[0],
         path,
@@ -434,7 +434,7 @@ export function buildTreeFolderIndex(
           index: node.index,
           name: node.name,
         });
-      } else if (schema || node.customFolderBlocks) {
+      } else if (schema || (node.customFolderBlocks && node.customFolderBlocks.length > 0)) {
         segName = renderFolderNameFromSchema(
           schema ?? workspace.schemas[0],
           nextPath,

@@ -7,6 +7,7 @@ import { createDefaultSchemas } from '../src/core/schema';
 import { createEmptyVirtualDraft } from '../src/core/virtualDraft';
 import { toFsKey } from './path-utils';
 import type {
+  BaseFolderProfileSummary,
   ClassNode,
   SchemaBlock,
   TransactionBatch,
@@ -18,7 +19,16 @@ const META_DIR_NAME = '.referencer';
 const WORKSPACE_FILE = 'workspace.json';
 const HISTORY_FILE = 'history.json';
 const DRAFT_STATE_FILE = 'draft-state.json';
+const BASES_INDEX_FILE = 'bases.json';
+const BASES_DIR_NAME = 'bases';
+const DEFAULT_BASE_ID = 'default';
 const MAX_HISTORY_BATCHES = 500;
+
+interface BasesIndex {
+  version: 1;
+  activeBaseId: string;
+  bases: BaseFolderProfileSummary[];
+}
 
 const fileLocks = new Map<string, Promise<unknown>>();
 
@@ -44,6 +54,74 @@ function withFileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
 
 export function getMetaDir(rootPath: string): string {
   return path.join(rootPath, META_DIR_NAME);
+}
+
+export function normalizeBaseId(baseId?: string): string {
+  const trimmed = typeof baseId === 'string' ? baseId.trim() : '';
+  if (!trimmed || trimmed === DEFAULT_BASE_ID) {
+    return DEFAULT_BASE_ID;
+  }
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(trimmed)) {
+    throw new Error('Invalid base folder profile ID.');
+  }
+  return trimmed;
+}
+
+function getBasesIndexPath(rootPath: string): string {
+  return path.join(getMetaDir(rootPath), BASES_INDEX_FILE);
+}
+
+export function getBaseMetaDir(rootPath: string, baseId?: string): string {
+  const safeId = normalizeBaseId(baseId);
+  return safeId === DEFAULT_BASE_ID
+    ? getMetaDir(rootPath)
+    : path.join(getMetaDir(rootPath), BASES_DIR_NAME, safeId);
+}
+
+function normalizeBaseNameForCompare(name?: string): string {
+  return typeof name === 'string' ? name.trim().toLowerCase() : '';
+}
+
+function assertValidBaseFolderName(
+  baseFolderName: string,
+  existingBases: BaseFolderProfileSummary[],
+  excludeBaseId?: string
+): string {
+  const trimmed = baseFolderName.trim();
+  if (!trimmed) {
+    throw new Error('Please enter a valid Base Folder name.');
+  }
+  if (trimmed.toLowerCase() === META_DIR_NAME) {
+    throw new Error('".referencer" is reserved for Referencer metadata.');
+  }
+  const invalidSentinel = '__REF_INVALID_BASE_NAME__';
+  const safeName =
+    trimmed === invalidSentinel
+      ? invalidSentinel
+      : sanitizeWindowsName(trimmed, invalidSentinel);
+  if (!safeName || (safeName === invalidSentinel && trimmed !== invalidSentinel)) {
+    throw new Error('Please enter a valid Base Folder name.');
+  }
+  if (safeName.toLowerCase() === META_DIR_NAME) {
+    throw new Error('".referencer" is reserved for Referencer metadata.');
+  }
+  const targetKey = safeName.toLowerCase();
+  const collision = existingBases.find(
+    (entry) =>
+      entry.id !== excludeBaseId &&
+      normalizeBaseNameForCompare(entry.baseFolderName) === targetKey
+  );
+  if (collision) {
+    throw new Error(`Base folder "${safeName}" already exists in this workspace.`);
+  }
+  return safeName;
+}
+
+function stripTransientWorkspaceFields(ws: WorkspaceConfig): WorkspaceConfig {
+  const copy = { ...ws };
+  delete copy.activeBaseId;
+  delete copy.baseProfiles;
+  return copy;
 }
 
 export function getFinalBaseDir(rootPath: string, baseFolderName: string): string {
@@ -219,20 +297,108 @@ export class WorkspaceRootMissingError extends Error {
   }
 }
 
-export async function loadWorkspace(rootPath: string): Promise<WorkspaceConfig> {
+async function assertWorkspaceRootDir(rootPath: string): Promise<void> {
   const rootStat = await fs.stat(rootPath).catch(() => null);
   if (!rootStat || !rootStat.isDirectory()) {
     throw new WorkspaceRootMissingError(rootPath);
   }
-  const filePath = path.join(getMetaDir(rootPath), WORKSPACE_FILE);
+}
+
+async function readBasesIndexUnsafe(
+  rootPath: string
+): Promise<{ index: BasesIndex; existsOnDisk: boolean }> {
+  const indexPath = getBasesIndexPath(rootPath);
+  const raw = await readJsonSafe<Partial<BasesIndex> | null>(indexPath, null);
+  if (raw && typeof raw === 'object' && Array.isArray(raw.bases) && raw.bases.length > 0) {
+    const cleanedBases: BaseFolderProfileSummary[] = [];
+    const seenIds = new Set<string>();
+    for (const entry of raw.bases) {
+      if (!entry || typeof entry.id !== 'string') continue;
+      try {
+        const safeId = normalizeBaseId(entry.id);
+        if (seenIds.has(safeId)) continue;
+        seenIds.add(safeId);
+        cleanedBases.push({
+          id: safeId,
+          ...(typeof entry.baseFolderName === 'string' && entry.baseFolderName.trim()
+            ? { baseFolderName: entry.baseFolderName.trim() }
+            : {}),
+        });
+      } catch {
+        // Ignore malformed profile entries
+      }
+    }
+    if (cleanedBases.length > 0) {
+      const requestedActive =
+        typeof raw.activeBaseId === 'string' ? raw.activeBaseId : cleanedBases[0].id;
+      const activeEntry =
+        cleanedBases.find((b) => b.id === requestedActive) ?? cleanedBases[0];
+      return {
+        existsOnDisk: true,
+        index: {
+          version: 1,
+          activeBaseId: activeEntry.id,
+          bases: cleanedBases,
+        },
+      };
+    }
+  }
+
+  const legacyWsPath = path.join(getBaseMetaDir(rootPath, DEFAULT_BASE_ID), WORKSPACE_FILE);
+  const legacyWs = await readJsonSafe<Partial<WorkspaceConfig> | null>(legacyWsPath, null);
+  const baseFolderName =
+    legacyWs && typeof legacyWs.baseFolderName === 'string' && legacyWs.baseFolderName.trim()
+      ? legacyWs.baseFolderName.trim()
+      : undefined;
+  return {
+    existsOnDisk: false,
+    index: {
+      version: 1,
+      activeBaseId: DEFAULT_BASE_ID,
+      bases: [
+        {
+          id: DEFAULT_BASE_ID,
+          ...(baseFolderName ? { baseFolderName } : {}),
+        },
+      ],
+    },
+  };
+}
+
+async function resolveTargetBaseId(rootPath: string, baseId?: string): Promise<string> {
+  await assertWorkspaceRootDir(rootPath);
+  return withFileLock(getBasesIndexPath(rootPath), async () => {
+    const { index, existsOnDisk } = await readBasesIndexUnsafe(rootPath);
+    const targetBaseId =
+      baseId !== undefined ? normalizeBaseId(baseId) : index.activeBaseId;
+    const isKnownBase = existsOnDisk
+      ? index.bases.some((b) => b.id === targetBaseId)
+      : targetBaseId === DEFAULT_BASE_ID;
+    if (!isKnownBase) {
+      throw new Error(`Base folder profile "${targetBaseId}" not found.`);
+    }
+    return targetBaseId;
+  });
+}
+
+async function loadWorkspaceForBase(
+  rootPath: string,
+  targetBaseId: string,
+  bases: BaseFolderProfileSummary[]
+): Promise<WorkspaceConfig> {
+  const filePath = path.join(getBaseMetaDir(rootPath, targetBaseId), WORKSPACE_FILE);
   return withFileLock(filePath, async () => {
     const defaultWs = createDefaultWorkspace(rootPath);
     const loaded = await readJsonSafe<WorkspaceConfig | null>(filePath, null);
     if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) {
-      await writeJsonAtomic(filePath, defaultWs);
-      return defaultWs;
+      await writeJsonAtomic(filePath, stripTransientWorkspaceFields(defaultWs));
+      return {
+        ...defaultWs,
+        activeBaseId: targetBaseId,
+        baseProfiles: bases,
+      };
     }
-    const hydrated: WorkspaceConfig = {
+    const hydratedBase: WorkspaceConfig = {
       ...defaultWs,
       ...loaded,
       tree: Array.isArray(loaded.tree) ? loaded.tree : [],
@@ -246,21 +412,199 @@ export async function loadWorkspace(rootPath: string): Promise<WorkspaceConfig> 
           : defaultWs.defaultSchemaId,
       rootPath,
     };
-    const { workspace: migrated, changed } = migrateWorkspaceSchemas(hydrated);
+    const { workspace: migrated, changed } = migrateWorkspaceSchemas(hydratedBase);
     if (changed) {
-      await writeJsonAtomic(filePath, migrated);
+      await writeJsonAtomic(filePath, stripTransientWorkspaceFields(migrated));
     }
-    return migrated;
+    const syncedBases = bases.map((b) =>
+      b.id === targetBaseId
+        ? {
+            id: b.id,
+            ...(migrated.baseFolderName ? { baseFolderName: migrated.baseFolderName } : {}),
+          }
+        : b
+    );
+    return {
+      ...migrated,
+      activeBaseId: targetBaseId,
+      baseProfiles: syncedBases,
+    };
+  });
+}
+
+export async function loadWorkspace(
+  rootPath: string,
+  baseId?: string
+): Promise<WorkspaceConfig> {
+  await assertWorkspaceRootDir(rootPath);
+  return withFileLock(getBasesIndexPath(rootPath), async () => {
+    const { index, existsOnDisk } = await readBasesIndexUnsafe(rootPath);
+    const targetBaseId = baseId !== undefined ? normalizeBaseId(baseId) : index.activeBaseId;
+    if (existsOnDisk && !index.bases.some((b) => b.id === targetBaseId)) {
+      throw new Error(`Base folder profile "${targetBaseId}" not found.`);
+    }
+    return loadWorkspaceForBase(rootPath, targetBaseId, index.bases);
   });
 }
 
 export async function saveWorkspace(workspace: WorkspaceConfig): Promise<void> {
-  const filePath = path.join(getMetaDir(workspace.rootPath), WORKSPACE_FILE);
-  await withFileLock(filePath, () => writeJsonAtomic(filePath, workspace));
+  await assertWorkspaceRootDir(workspace.rootPath);
+  await withFileLock(getBasesIndexPath(workspace.rootPath), async () => {
+    const { index, existsOnDisk } = await readBasesIndexUnsafe(workspace.rootPath);
+    const targetBaseId =
+      workspace.activeBaseId !== undefined
+        ? normalizeBaseId(workspace.activeBaseId)
+        : index.activeBaseId;
+    const isKnownBase = existsOnDisk
+      ? index.bases.some((b) => b.id === targetBaseId)
+      : targetBaseId === DEFAULT_BASE_ID;
+    if (!isKnownBase) {
+      throw new Error(`Base folder profile "${targetBaseId}" not found.`);
+    }
+
+    const rawName = typeof workspace.baseFolderName === 'string' ? workspace.baseFolderName.trim() : '';
+    const validatedName = rawName
+      ? assertValidBaseFolderName(rawName, index.bases, targetBaseId)
+      : undefined;
+
+    const toSave = stripTransientWorkspaceFields({
+      ...workspace,
+      ...(validatedName ? { baseFolderName: validatedName } : {}),
+    });
+    if (!validatedName) {
+      delete toSave.baseFolderName;
+    }
+
+    const filePath = path.join(getBaseMetaDir(workspace.rootPath, targetBaseId), WORKSPACE_FILE);
+    await withFileLock(filePath, () => writeJsonAtomic(filePath, toSave));
+
+    if (existsOnDisk) {
+      const prevEntry = index.bases.find((b) => b.id === targetBaseId);
+      const prevName = prevEntry?.baseFolderName;
+      if (prevName !== validatedName) {
+        const nextIndex: BasesIndex = {
+          ...index,
+          bases: index.bases.map((b) =>
+            b.id === targetBaseId
+              ? {
+                  id: b.id,
+                  ...(validatedName ? { baseFolderName: validatedName } : {}),
+                }
+              : b
+          ),
+        };
+        await writeJsonAtomic(getBasesIndexPath(workspace.rootPath), nextIndex);
+      }
+    }
+  });
 }
 
-export async function loadHistory(rootPath: string): Promise<TransactionBatch[]> {
-  const filePath = path.join(getMetaDir(rootPath), HISTORY_FILE);
+export async function createBaseFolderProfile(
+  rootPath: string,
+  baseFolderName: string
+): Promise<WorkspaceConfig> {
+  await assertWorkspaceRootDir(rootPath);
+  return withFileLock(getBasesIndexPath(rootPath), async () => {
+    const { index } = await readBasesIndexUnsafe(rootPath);
+    const safeName = assertValidBaseFolderName(baseFolderName, index.bases);
+
+    let newId = '';
+    do {
+      newId = `base-${crypto.randomUUID().slice(0, 8)}`;
+    } while (index.bases.some((b) => b.id === newId));
+
+    const freshBase: WorkspaceConfig = {
+      ...createDefaultWorkspace(rootPath),
+      baseFolderName: safeName,
+    };
+
+    const wsPath = path.join(getBaseMetaDir(rootPath, newId), WORKSPACE_FILE);
+    await withFileLock(wsPath, () =>
+      writeJsonAtomic(wsPath, stripTransientWorkspaceFields(freshBase))
+    );
+
+    const nextIndex: BasesIndex = {
+      version: 1,
+      activeBaseId: newId,
+      bases: [...index.bases, { id: newId, baseFolderName: safeName }],
+    };
+    await writeJsonAtomic(getBasesIndexPath(rootPath), nextIndex);
+
+    return {
+      ...freshBase,
+      activeBaseId: newId,
+      baseProfiles: nextIndex.bases,
+    };
+  });
+}
+
+export async function switchBaseFolderProfile(
+  rootPath: string,
+  baseId: string
+): Promise<WorkspaceConfig> {
+  await assertWorkspaceRootDir(rootPath);
+  const safeId = normalizeBaseId(baseId);
+  return withFileLock(getBasesIndexPath(rootPath), async () => {
+    const { index, existsOnDisk } = await readBasesIndexUnsafe(rootPath);
+    if (!index.bases.some((b) => b.id === safeId)) {
+      throw new Error(`Base folder profile "${safeId}" not found.`);
+    }
+    if (existsOnDisk || index.activeBaseId !== safeId) {
+      const nextIndex: BasesIndex = {
+        ...index,
+        activeBaseId: safeId,
+      };
+      await writeJsonAtomic(getBasesIndexPath(rootPath), nextIndex);
+    }
+    return loadWorkspaceForBase(rootPath, safeId, index.bases);
+  });
+}
+
+export async function deleteBaseFolderProfile(
+  rootPath: string,
+  baseId: string
+): Promise<WorkspaceConfig> {
+  await assertWorkspaceRootDir(rootPath);
+  const safeId = normalizeBaseId(baseId);
+  return withFileLock(getBasesIndexPath(rootPath), async () => {
+    const { index } = await readBasesIndexUnsafe(rootPath);
+    if (!index.bases.some((b) => b.id === safeId)) {
+      throw new Error(`Base folder profile "${safeId}" not found.`);
+    }
+    if (index.bases.length <= 1) {
+      throw new Error('Cannot remove the last Base Folder profile in this workspace.');
+    }
+
+    const remaining = index.bases.filter((b) => b.id !== safeId);
+    const nextActiveId = index.activeBaseId === safeId ? remaining[0].id : index.activeBaseId;
+    const nextIndex: BasesIndex = {
+      version: 1,
+      activeBaseId: nextActiveId,
+      bases: remaining,
+    };
+    await writeJsonAtomic(getBasesIndexPath(rootPath), nextIndex);
+
+    if (safeId === DEFAULT_BASE_ID) {
+      const metaRoot = getMetaDir(rootPath);
+      await Promise.all([
+        fs.unlink(path.join(metaRoot, WORKSPACE_FILE)).catch(() => {}),
+        fs.unlink(path.join(metaRoot, DRAFT_STATE_FILE)).catch(() => {}),
+        fs.unlink(path.join(metaRoot, HISTORY_FILE)).catch(() => {}),
+      ]);
+    } else {
+      await fs.rm(getBaseMetaDir(rootPath, safeId), { recursive: true, force: true });
+    }
+
+    return loadWorkspaceForBase(rootPath, nextActiveId, remaining);
+  });
+}
+
+export async function loadHistory(
+  rootPath: string,
+  baseId?: string
+): Promise<TransactionBatch[]> {
+  const targetBaseId = await resolveTargetBaseId(rootPath, baseId);
+  const filePath = path.join(getBaseMetaDir(rootPath, targetBaseId), HISTORY_FILE);
   return withFileLock(filePath, async () => {
     const raw = await readJsonSafe<unknown>(filePath, []);
     return Array.isArray(raw) ? (raw as TransactionBatch[]) : [];
@@ -269,9 +613,11 @@ export async function loadHistory(rootPath: string): Promise<TransactionBatch[]>
 
 export async function saveHistory(
   rootPath: string,
-  batches: TransactionBatch[]
+  batches: TransactionBatch[],
+  baseId?: string
 ): Promise<void> {
-  const filePath = path.join(getMetaDir(rootPath), HISTORY_FILE);
+  const targetBaseId = await resolveTargetBaseId(rootPath, baseId);
+  const filePath = path.join(getBaseMetaDir(rootPath, targetBaseId), HISTORY_FILE);
   await withFileLock(filePath, () =>
     writeJsonAtomic(filePath, batches.slice(0, MAX_HISTORY_BATCHES))
   );
@@ -279,9 +625,11 @@ export async function saveHistory(
 
 export async function appendHistoryBatch(
   rootPath: string,
-  batch: TransactionBatch
+  batch: TransactionBatch,
+  baseId?: string
 ): Promise<TransactionBatch[]> {
-  const filePath = path.join(getMetaDir(rootPath), HISTORY_FILE);
+  const targetBaseId = await resolveTargetBaseId(rootPath, baseId);
+  const filePath = path.join(getBaseMetaDir(rootPath, targetBaseId), HISTORY_FILE);
   return withFileLock(filePath, async () => {
     const raw = await readJsonSafe<unknown>(filePath, []);
     const existing = Array.isArray(raw) ? (raw as TransactionBatch[]) : [];
@@ -293,9 +641,11 @@ export async function appendHistoryBatch(
 
 export async function updateHistory(
   rootPath: string,
-  updater: (existing: TransactionBatch[]) => TransactionBatch[]
+  updater: (existing: TransactionBatch[]) => TransactionBatch[],
+  baseId?: string
 ): Promise<TransactionBatch[]> {
-  const filePath = path.join(getMetaDir(rootPath), HISTORY_FILE);
+  const targetBaseId = await resolveTargetBaseId(rootPath, baseId);
+  const filePath = path.join(getBaseMetaDir(rootPath, targetBaseId), HISTORY_FILE);
   return withFileLock(filePath, async () => {
     const raw = await readJsonSafe<unknown>(filePath, []);
     const existing = Array.isArray(raw) ? (raw as TransactionBatch[]) : [];
@@ -330,8 +680,12 @@ function hydrateDraftState(raw: unknown): VirtualDraftState {
   };
 }
 
-export async function loadDraftState(rootPath: string): Promise<VirtualDraftState> {
-  const filePath = path.join(getMetaDir(rootPath), DRAFT_STATE_FILE);
+export async function loadDraftState(
+  rootPath: string,
+  baseId?: string
+): Promise<VirtualDraftState> {
+  const targetBaseId = await resolveTargetBaseId(rootPath, baseId);
+  const filePath = path.join(getBaseMetaDir(rootPath, targetBaseId), DRAFT_STATE_FILE);
   return withFileLock(filePath, async () => {
     const raw = await readJsonSafe<unknown>(filePath, null);
     return hydrateDraftState(raw);
@@ -340,9 +694,11 @@ export async function loadDraftState(rootPath: string): Promise<VirtualDraftStat
 
 export async function saveDraftState(
   rootPath: string,
-  state: VirtualDraftState
+  state: VirtualDraftState,
+  baseId?: string
 ): Promise<void> {
-  const filePath = path.join(getMetaDir(rootPath), DRAFT_STATE_FILE);
+  const targetBaseId = await resolveTargetBaseId(rootPath, baseId);
+  const filePath = path.join(getBaseMetaDir(rootPath, targetBaseId), DRAFT_STATE_FILE);
   await withFileLock(filePath, () =>
     writeJsonAtomic(filePath, hydrateDraftState(state))
   );
@@ -350,9 +706,11 @@ export async function saveDraftState(
 
 export async function updateDraftState(
   rootPath: string,
-  updater: (current: VirtualDraftState) => VirtualDraftState
+  updater: (current: VirtualDraftState) => VirtualDraftState,
+  baseId?: string
 ): Promise<VirtualDraftState> {
-  const filePath = path.join(getMetaDir(rootPath), DRAFT_STATE_FILE);
+  const targetBaseId = await resolveTargetBaseId(rootPath, baseId);
+  const filePath = path.join(getBaseMetaDir(rootPath, targetBaseId), DRAFT_STATE_FILE);
   return withFileLock(filePath, async () => {
     const raw = await readJsonSafe<unknown>(filePath, null);
     const current = hydrateDraftState(raw);

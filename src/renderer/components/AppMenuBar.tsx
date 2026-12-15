@@ -42,7 +42,10 @@ export interface AppMenuBarProps {
   onPickFiles: () => void;
   onPickFolders: () => void;
   onImportProgress?: () => void;
+  onImportFolderAsClass?: () => void;
+  onImportAsBaseFolder?: () => void;
   onOpenBaseFolder: () => void;
+  onNewBaseFolder?: () => void;
   onExportIndex: (format: IndexExportFormat) => void;
   onFinalize: () => void;
   onSetMode: (mode: OperationMode) => void;
@@ -51,6 +54,7 @@ export interface AppMenuBarProps {
   onOpenSettings: () => void;
   onSetMainView: (view: 'stage' | 'schema' | 'explorer') => void;
   onToggleStagePreview: () => void;
+  onFocusPreview?: () => void;
   onResetLayout: () => void;
   onFocusTreeSearch: () => void;
   onRefreshExplorer: () => void;
@@ -87,7 +91,10 @@ export function AppMenuBar({
   onPickFiles,
   onPickFolders,
   onImportProgress,
+  onImportFolderAsClass,
+  onImportAsBaseFolder,
   onOpenBaseFolder,
+  onNewBaseFolder,
   onExportIndex,
   onFinalize,
   onSetMode,
@@ -96,6 +103,7 @@ export function AppMenuBar({
   onOpenSettings,
   onSetMainView,
   onToggleStagePreview,
+  onFocusPreview,
   onResetLayout,
   onFocusTreeSearch,
   onRefreshExplorer,
@@ -210,11 +218,33 @@ export function AppMenuBar({
         },
         {
           id: 'import-progress',
-          label: 'Import Existing Progress...',
-          disabled: !isReady,
+          label: 'Merge Base Folder...',
+          disabled: !isReady || isBusy,
           icon: <FolderInput className="h-3.5 w-3.5 text-indigo-400" />,
           onSelect: () => onImportProgress?.(),
         },
+        ...(onImportFolderAsClass
+          ? [
+              {
+                id: 'import-as-class',
+                label: 'Import Folder as Class...',
+                disabled: !isReady || isBusy,
+                icon: <FolderPlus className="h-3.5 w-3.5 text-amber-400" />,
+                onSelect: onImportFolderAsClass,
+              },
+            ]
+          : []),
+        ...(onImportAsBaseFolder
+          ? [
+              {
+                id: 'import-as-base',
+                label: 'Import as Base Folder...',
+                disabled: !isReady || isBusy,
+                icon: <Layers className="h-3.5 w-3.5 text-emerald-400" />,
+                onSelect: onImportAsBaseFolder,
+              },
+            ]
+          : []),
         {
           id: 'open-base',
           label: 'Open Base Folder in Explorer',
@@ -223,6 +253,17 @@ export function AppMenuBar({
           icon: <ExternalLink className="h-3.5 w-3.5 text-slate-300" />,
           onSelect: onOpenBaseFolder,
         },
+        ...(onNewBaseFolder
+          ? [
+              {
+                id: 'new-base',
+                label: 'New Base Folder...',
+                disabled: !isReady || isBusy,
+                icon: <FolderPlus className="h-3.5 w-3.5 text-indigo-400" />,
+                onSelect: onNewBaseFolder,
+              },
+            ]
+          : []),
         { kind: 'separator', id: 'sep-f2' },
         {
           id: 'export-csv',
@@ -335,6 +376,18 @@ export function AppMenuBar({
           icon: <Eye className="h-3.5 w-3.5 text-slate-300" />,
           onSelect: onToggleStagePreview,
         },
+        ...(onFocusPreview
+          ? [
+              {
+                id: 'focus-preview',
+                label: 'Focus Preview Pane',
+                shortcut: 'Alt+V',
+                disabled: !isReady || mainView === 'schema',
+                icon: <Eye className="h-3.5 w-3.5 text-indigo-400" />,
+                onSelect: onFocusPreview,
+              },
+            ]
+          : []),
         {
           id: 'focus-tree-search',
           label: 'Search Class Tree',
@@ -563,6 +616,8 @@ export function AppMenuBar({
                     <div className="flex justify-between text-slate-400"><span>Stage / Schema / Explorer</span><code className="text-indigo-300">Alt + 1 / 2 / 3</code></div>
                     <div className="flex justify-between text-slate-400"><span>Class Tree Search / Nav</span><code className="text-indigo-300">Alt + T / N</code></div>
                     <div className="flex justify-between text-slate-400"><span>File Deck List</span><code className="text-indigo-300">Alt + D</code></div>
+                    <div className="flex justify-between text-slate-400"><span>Focus Preview Pane</span><code className="text-indigo-300">Alt + V</code></div>
+                    <div className="flex justify-between text-slate-400"><span>Scroll / Page / Sheets in Preview</span><code className="text-indigo-300">Arrows / [ ] / Esc</code></div>
                     <div className="flex justify-between text-slate-400"><span>Select / Deselect in Deck</span><code className="text-indigo-300">Space / Esc</code></div>
                     <div className="flex justify-between text-slate-400"><span>Menus (File/Edit/View/Help)</span><code className="text-indigo-300">Alt + U F/E/V/H</code></div>
                   </div>

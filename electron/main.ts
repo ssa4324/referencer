@@ -1,8 +1,7 @@
 import crypto from 'node:crypto';
-import { createReadStream, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import {
   app,
@@ -50,7 +49,10 @@ import {
   toFsKey,
   WorkspaceAccessGuard,
 } from './security';
+import { PreviewBufferCache, resolvePdfJsAsset } from './preview-cache';
 import {
+  createBaseFolderProfile,
+  deleteBaseFolderProfile,
   getFinalBaseDir,
   loadDraftState,
   loadHistory,
@@ -60,6 +62,7 @@ import {
   removeRecentWorkspace,
   saveDraftState,
   saveWorkspace,
+  switchBaseFolderProfile,
   WorkspaceRootMissingError,
 } from './store';
 
@@ -71,6 +74,7 @@ let closeSafetyTimer: ReturnType<typeof setTimeout> | null = null;
 let autoUpdaterInitialized = false;
 let updateCheckInFlight = false;
 let manualUpdateCheck = false;
+let manualDownloadInFlight = false;
 const accessGuard = new WorkspaceAccessGuard();
 
 if (process.platform === 'win32') {
@@ -104,16 +108,28 @@ process.on('unhandledRejection', (reason) => {
 });
 
 function resolveWindowIconPath(): string | undefined {
-  const candidates = [
-    path.join(__dirname, '../build/icon.png'),
-    path.join(__dirname, '../build/icon.ico'),
-    ...(process.resourcesPath
+  const candidates =
+    process.platform === 'win32'
       ? [
-          path.join(process.resourcesPath, 'build/icon.png'),
-          path.join(process.resourcesPath, 'build/icon.ico'),
+          path.join(__dirname, '../build/icon.ico'),
+          path.join(__dirname, '../build/icon.png'),
+          ...(process.resourcesPath
+            ? [
+                path.join(process.resourcesPath, 'build/icon.ico'),
+                path.join(process.resourcesPath, 'build/icon.png'),
+              ]
+            : []),
         ]
-      : []),
-  ];
+      : [
+          path.join(__dirname, '../build/icon.png'),
+          path.join(__dirname, '../build/icon.ico'),
+          ...(process.resourcesPath
+            ? [
+                path.join(process.resourcesPath, 'build/icon.png'),
+                path.join(process.resourcesPath, 'build/icon.ico'),
+              ]
+            : []),
+        ];
   return candidates.find((candidate) => existsSync(candidate));
 }
 interface PreviewStreamEntry {
@@ -121,12 +137,26 @@ interface PreviewStreamEntry {
   absPath: string;
   mimeType: string;
   finalBase?: string;
+  sizeBytes?: number;
+  mtimeMs?: number;
+  realAbs?: string;
+  verifiedAtMs?: number;
 }
 const previewStreamTokens = new Map<string, PreviewStreamEntry>();
 const previewTokenByAbsKey = new Map<string, string>();
+const previewBufferCache = new PreviewBufferCache();
 const MAX_PDF_PREVIEW_BYTES = 20 * 1024 * 1024;
 const MAX_MEDIA_PREVIEW_BYTES = 15 * 1024 * 1024;
 const MAX_STREAM_PREVIEW_TOKENS = 128;
+const TOKEN_VERIFY_TTL_MS = 2000;
+
+const PREVIEW_CORS_HEADERS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+  'Access-Control-Allow-Headers': 'Range',
+  'Access-Control-Expose-Headers':
+    'Accept-Ranges, Content-Range, Content-Length, Content-Type',
+};
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -136,6 +166,7 @@ protocol.registerSchemesAsPrivileged([
       secure: true,
       supportFetchAPI: true,
       stream: true,
+      corsEnabled: true,
     },
   },
 ]);
@@ -143,6 +174,7 @@ protocol.registerSchemesAsPrivileged([
 function clearPdfPreviewTokens(): void {
   previewStreamTokens.clear();
   previewTokenByAbsKey.clear();
+  previewBufferCache.clear();
   clearParsedPreviewCache();
 }
 
@@ -150,16 +182,26 @@ function registerStreamPreviewToken(
   kind: 'pdf' | 'media',
   absPath: string,
   mimeType: string,
-  finalBase?: string
+  finalBase?: string,
+  sizeBytes?: number,
+  mtimeMs?: number
 ): string {
   const absKey = `${kind}::${toFsKey(absPath)}`;
   const ext = kind === 'pdf' ? '.pdf' : path.extname(absPath).toLowerCase();
   const existing = previewTokenByAbsKey.get(absKey);
   if (existing && previewStreamTokens.has(existing)) {
     const entry = previewStreamTokens.get(existing)!;
-    if (entry.absPath === absPath && entry.mimeType === mimeType) {
+    if (
+      entry.absPath === absPath &&
+      entry.mimeType === mimeType &&
+      entry.sizeBytes === sizeBytes &&
+      entry.mtimeMs === mtimeMs
+    ) {
       previewStreamTokens.delete(existing);
-      previewStreamTokens.set(existing, { kind, absPath, mimeType, finalBase });
+      previewStreamTokens.set(existing, {
+        ...entry,
+        finalBase,
+      });
       return `referencer-preview://${kind}/${existing}${ext}`;
     }
     previewStreamTokens.delete(existing);
@@ -177,7 +219,14 @@ function registerStreamPreviewToken(
       }
     }
   }
-  previewStreamTokens.set(token, { kind, absPath, mimeType, finalBase });
+  previewStreamTokens.set(token, {
+    kind,
+    absPath,
+    mimeType,
+    finalBase,
+    sizeBytes,
+    mtimeMs,
+  });
   previewTokenByAbsKey.set(absKey, token);
   return `referencer-preview://${kind}/${token}${ext}`;
 }
@@ -235,7 +284,7 @@ function getRecentFilePath(): string {
 function createWindow() {
   Menu.setApplicationMenu(null);
 
-  const rawDevUrl = process.env.VITE_DEV_SERVER_URL;
+  const rawDevUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined;
   const devUrl = rawDevUrl && isAllowedDevUrl(rawDevUrl) ? rawDevUrl : undefined;
   const distIndexUrl = pathToFileURL(path.join(__dirname, '../dist/index.html')).href;
 
@@ -277,7 +326,7 @@ function createWindow() {
 
   mainWindow.on('close', (event) => {
     if (allowWindowClose || isInstallingUpdate || !mainWindow || mainWindow.isDestroyed()) return;
-    if (mainWindow.webContents.isDestroyed()) return;
+    if (mainWindow.webContents.isDestroyed() || mainWindow.webContents.isCrashed()) return;
     event.preventDefault();
     if (closeHandshakePending) return;
     closeHandshakePending = true;
@@ -288,7 +337,7 @@ function createWindow() {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.close();
       }
-    }, 2000);
+    }, 8000);
     mainWindow.webContents.send('app:beforeClose');
   });
 
@@ -307,17 +356,33 @@ function createWindow() {
   mainWindow.webContents.on('will-attach-webview', (event) => {
     event.preventDefault();
   });
-  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+  const isAllowedAppUrl = (targetUrl: string): boolean => {
     try {
       if (devUrl) {
-        if (new URL(targetUrl).origin === new URL(devUrl).origin) return;
+        if (new URL(targetUrl).origin === new URL(devUrl).origin) return true;
       } else if (targetUrl === distIndexUrl) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  };
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (isAllowedAppUrl(targetUrl)) return;
+    event.preventDefault();
+  });
+  mainWindow.webContents.on('will-frame-navigate', (details) => {
+    if (isAllowedAppUrl(details.url)) return;
+    try {
+      const protocolName = new URL(details.url).protocol;
+      if (protocolName === 'referencer-preview:' || protocolName === 'blob:') {
         return;
       }
     } catch {
-      // Invalid URL; fall through to block navigation
+      // Invalid URL; fall through to block
     }
-    event.preventDefault();
+    details.preventDefault();
   });
 
   if (devUrl) {
@@ -329,15 +394,44 @@ function createWindow() {
 
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
-  const rawDevUrl = process.env.VITE_DEV_SERVER_URL;
+  const rawDevUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined;
   const devOrigin = rawDevUrl && isAllowedDevUrl(rawDevUrl) ? new URL(rawDevUrl).origin : null;
 
   protocol.handle('referencer-preview', async (request) => {
     try {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, { status: 204, headers: PREVIEW_CORS_HEADERS });
+      }
       if (request.method !== 'GET' && request.method !== 'HEAD') {
         return new Response('Method not allowed', { status: 405 });
       }
       const parsed = new URL(request.url);
+      if (parsed.hostname === 'pdfjs') {
+        const resolvedAsset = resolvePdfJsAsset(parsed.pathname, [
+          path.join(__dirname, '../dist/pdfjs'),
+          path.join(__dirname, '../node_modules/pdfjs-dist'),
+          path.join(process.cwd(), 'node_modules/pdfjs-dist'),
+        ]);
+        if (!resolvedAsset) {
+          return new Response('Asset not found', { status: 404 });
+        }
+        const assetBuf = await fs.readFile(resolvedAsset.absPath);
+        const assetHeaders: Record<string, string> = {
+          ...PREVIEW_CORS_HEADERS,
+          'Content-Type': resolvedAsset.mimeType,
+          'Content-Length': String(assetBuf.byteLength),
+          'Cache-Control': 'public, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
+        };
+        if (request.method === 'HEAD') {
+          return new Response(null, { status: 200, headers: assetHeaders });
+        }
+        return new Response(assetBuf as unknown as Uint8Array<ArrayBuffer>, {
+          status: 200,
+          headers: assetHeaders,
+        });
+      }
+
       if (parsed.hostname !== 'pdf' && parsed.hostname !== 'media') {
         return new Response('Not found', { status: 404 });
       }
@@ -350,64 +444,138 @@ app.whenReady().then(() => {
       previewStreamTokens.delete(token);
       previewStreamTokens.set(token, entry);
 
-      if (entry.finalBase) {
-        await assertRealPathInside(entry.finalBase, entry.absPath);
-      }
-      const realAbs = await fs.realpath(entry.absPath);
-      if (isUncPath(realAbs)) {
-        return new Response('Preview unavailable', { status: 403 });
-      }
-      const stat = await fs.stat(realAbs);
       const maxSize =
         entry.kind === 'pdf' ? MAX_PDF_PREVIEW_BYTES : MAX_MEDIA_PREVIEW_BYTES;
-      if (!stat.isFile() || stat.size > maxSize) {
-        return new Response('Preview unavailable', { status: 403 });
+      const now = Date.now();
+      let realAbs = entry.realAbs;
+      let sizeBytes = entry.sizeBytes;
+      let mtimeMs = entry.mtimeMs;
+
+      if (
+        !realAbs ||
+        sizeBytes == null ||
+        mtimeMs == null ||
+        !entry.verifiedAtMs ||
+        now - entry.verifiedAtMs > TOKEN_VERIFY_TTL_MS
+      ) {
+        const directLink = await fs.readlink(entry.absPath).catch(() => null);
+        if (directLink && isUncPath(directLink)) {
+          return new Response('Preview unavailable', { status: 403 });
+        }
+        if (entry.finalBase) {
+          await assertRealPathInside(entry.finalBase, entry.absPath);
+        }
+        realAbs = await fs.realpath(entry.absPath);
+        if (isUncPath(realAbs)) {
+          return new Response('Preview unavailable', { status: 403 });
+        }
+        const stat = await fs.stat(realAbs);
+        if (!stat.isFile() || stat.size > maxSize) {
+          return new Response('Preview unavailable', { status: 403 });
+        }
+        sizeBytes = stat.size;
+        mtimeMs = stat.mtimeMs;
+        entry.realAbs = realAbs;
+        entry.sizeBytes = sizeBytes;
+        entry.mtimeMs = mtimeMs;
+        entry.verifiedAtMs = now;
       }
 
       const headers: Record<string, string> = {
+        ...PREVIEW_CORS_HEADERS,
         'Content-Type': entry.mimeType,
         'Accept-Ranges': 'bytes',
         'Content-Disposition': 'inline',
         'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': 'no-store',
+        'Cache-Control': 'private, max-age=300',
       };
       if (entry.mimeType === 'image/svg+xml') {
         headers['Content-Security-Policy'] =
           "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'";
       }
 
+      const loadSynchronizedBuffer = async (): Promise<{ buf: Buffer; actualSize: number } | null> => {
+        const fullBuf = await previewBufferCache.getOrRead(realAbs!, sizeBytes!, mtimeMs!);
+        if (fullBuf.byteLength > maxSize) {
+          return null;
+        }
+        if (fullBuf.byteLength !== sizeBytes) {
+          const freshStat = await fs.stat(realAbs!).catch(() => null);
+          if (!freshStat || !freshStat.isFile() || freshStat.size > maxSize) {
+            return null;
+          }
+          sizeBytes = fullBuf.byteLength;
+          mtimeMs = freshStat.mtimeMs;
+          entry.sizeBytes = sizeBytes;
+          entry.mtimeMs = mtimeMs;
+          entry.verifiedAtMs = Date.now();
+        }
+        return { buf: fullBuf, actualSize: fullBuf.byteLength };
+      };
+
       const rangeHeader = request.headers.get('range');
       if (rangeHeader) {
-        const range = parseSingleByteRange(rangeHeader, stat.size);
+        if (request.method === 'HEAD') {
+          const range = parseSingleByteRange(rangeHeader, sizeBytes);
+          if (!range.ok) {
+            return new Response('Range Not Satisfiable', {
+              status: 416,
+              headers: {
+                ...PREVIEW_CORS_HEADERS,
+                'Content-Range': `bytes */${sizeBytes}`,
+              },
+            });
+          }
+          return new Response(null, {
+            status: 206,
+            headers: {
+              ...headers,
+              'Content-Range': `bytes ${range.start}-${range.end}/${sizeBytes}`,
+              'Content-Length': String(range.end - range.start + 1),
+            },
+          });
+        }
+
+        const loaded = await loadSynchronizedBuffer();
+        if (!loaded) {
+          return new Response('Preview unavailable', { status: 403 });
+        }
+        const range = parseSingleByteRange(rangeHeader, loaded.actualSize);
         if (!range.ok) {
           return new Response('Range Not Satisfiable', {
             status: 416,
             headers: {
-              'Content-Range': `bytes */${stat.size}`,
+              ...PREVIEW_CORS_HEADERS,
+              'Content-Range': `bytes */${loaded.actualSize}`,
             },
           });
         }
         const chunkLen = range.end - range.start + 1;
         const partialHeaders = {
           ...headers,
-          'Content-Range': `bytes ${range.start}-${range.end}/${stat.size}`,
+          'Content-Range': `bytes ${range.start}-${range.end}/${loaded.actualSize}`,
           'Content-Length': String(chunkLen),
         };
-        if (request.method === 'HEAD') {
-          return new Response(null, { status: 206, headers: partialHeaders });
-        }
-        const sliceStream = Readable.toWeb(
-          createReadStream(realAbs, { start: range.start, end: range.end })
-        ) as ReadableStream;
-        return new Response(sliceStream, { status: 206, headers: partialHeaders });
+        const slice = loaded.buf.subarray(range.start, range.end + 1);
+        return new Response(slice as unknown as Uint8Array<ArrayBuffer>, {
+          status: 206,
+          headers: partialHeaders,
+        });
       }
 
-      headers['Content-Length'] = String(stat.size);
       if (request.method === 'HEAD') {
+        headers['Content-Length'] = String(sizeBytes);
         return new Response(null, { status: 200, headers });
       }
-      const webStream = Readable.toWeb(createReadStream(realAbs)) as ReadableStream;
-      return new Response(webStream, { status: 200, headers });
+      const loaded = await loadSynchronizedBuffer();
+      if (!loaded) {
+        return new Response('Preview unavailable', { status: 403 });
+      }
+      headers['Content-Length'] = String(loaded.actualSize);
+      return new Response(loaded.buf as unknown as Uint8Array<ArrayBuffer>, {
+        status: 200,
+        headers,
+      });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT' || code === 'ENOTDIR') {
@@ -429,11 +597,12 @@ app.whenReady().then(() => {
     if (isAppDevMainFrame) {
       const csp = [
         `default-src 'self' blob:`,
-        `script-src 'self' 'unsafe-inline' ${devOrigin}`,
+        `script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' ${devOrigin}`,
+        `worker-src 'self' blob:`,
         `style-src 'self' 'unsafe-inline'`,
         `img-src 'self' data: blob: referencer-preview:`,
         `frame-src 'self' referencer-preview: blob:`,
-        `connect-src 'self' ${devOrigin} ws://localhost:* ws://127.0.0.1:*`,
+        `connect-src 'self' referencer-preview: ${devOrigin} ws://localhost:* ws://127.0.0.1:*`,
         `object-src 'none'`,
         `base-uri 'self'`,
       ].join('; ');
@@ -504,6 +673,7 @@ function setupAutoUpdater(): void {
   autoUpdater.on('update-available', (info) => {
     if (!manualUpdateCheck) return;
     manualUpdateCheck = false;
+    manualDownloadInFlight = true;
     void showUpdaterMessage({
       type: 'info',
       title: 'Update Available',
@@ -514,6 +684,7 @@ function setupAutoUpdater(): void {
   });
 
   autoUpdater.on('update-not-available', () => {
+    manualDownloadInFlight = false;
     if (!manualUpdateCheck) return;
     manualUpdateCheck = false;
     void showUpdaterMessage({
@@ -526,6 +697,7 @@ function setupAutoUpdater(): void {
 
   autoUpdater.on('update-downloaded', async (info) => {
     manualUpdateCheck = false;
+    manualDownloadInFlight = false;
     const choice = await showUpdaterMessage({
       type: 'info',
       buttons: ['Restart & Update', 'Later'],
@@ -545,12 +717,16 @@ function setupAutoUpdater(): void {
 
   autoUpdater.on('error', (err) => {
     console.error('Auto-update error:', err);
-    if (!manualUpdateCheck) return;
+    if (!manualUpdateCheck && !manualDownloadInFlight) return;
+    const wasDownload = manualDownloadInFlight && !manualUpdateCheck;
     manualUpdateCheck = false;
+    manualDownloadInFlight = false;
     void showUpdaterMessage({
       type: 'warning',
-      title: 'Update Check Failed',
-      message: 'Could not check for updates right now.',
+      title: wasDownload ? 'Update Download Failed' : 'Update Check Failed',
+      message: wasDownload
+        ? 'Could not download the update right now.'
+        : 'Could not check for updates right now.',
       detail: err instanceof Error ? err.message : String(err),
       noLink: true,
     });
@@ -662,12 +838,14 @@ function registerIpcHandlers() {
   ipcMain.handle('workspace:open', async (_event, rootPath: string) => {
     await assertAuthorizedRoot(rootPath);
     clearPdfPreviewTokens();
+    clearParsedPreviewCache();
     try {
       const workspace = await loadWorkspace(rootPath);
       await recordRecentWorkspace(getRecentFilePath(), rootPath);
       return workspace;
     } catch (err) {
       if (err instanceof WorkspaceRootMissingError) {
+        accessGuard.unauthorizeRoot(rootPath);
         await removeRecentWorkspace(getRecentFilePath(), rootPath).catch(() => {});
       }
       throw err;
@@ -681,6 +859,45 @@ function registerIpcHandlers() {
     await assertAuthorizedRoot(workspace.rootPath);
     await saveWorkspace(workspace);
   });
+
+  ipcMain.handle(
+    'workspace:createBase',
+    async (_event, rootPath: string, baseFolderName: string) => {
+      await assertAuthorizedRoot(rootPath);
+      if (typeof baseFolderName !== 'string') {
+        throw new Error('Invalid Base Folder name.');
+      }
+      clearPdfPreviewTokens();
+      clearParsedPreviewCache();
+      return createBaseFolderProfile(rootPath, baseFolderName);
+    }
+  );
+
+  ipcMain.handle(
+    'workspace:switchBase',
+    async (_event, rootPath: string, baseId: string) => {
+      await assertAuthorizedRoot(rootPath);
+      if (typeof baseId !== 'string') {
+        throw new Error('Invalid Base Folder profile ID.');
+      }
+      clearPdfPreviewTokens();
+      clearParsedPreviewCache();
+      return switchBaseFolderProfile(rootPath, baseId);
+    }
+  );
+
+  ipcMain.handle(
+    'workspace:deleteBase',
+    async (_event, rootPath: string, baseId: string) => {
+      await assertAuthorizedRoot(rootPath);
+      if (typeof baseId !== 'string') {
+        throw new Error('Invalid Base Folder profile ID.');
+      }
+      clearPdfPreviewTokens();
+      clearParsedPreviewCache();
+      return deleteBaseFolderProfile(rootPath, baseId);
+    }
+  );
 
   ipcMain.handle('workspace:recent', async () => {
     const recents = await loadRecentWorkspaces(getRecentFilePath());
@@ -731,12 +948,21 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('fs:statDroppedPaths', async (_event, paths: string[]) => {
-    if (!Array.isArray(paths)) {
-      throw new Error('Invalid paths list.');
+    if (!Array.isArray(paths) || paths.length > 2000) {
+      throw new Error('Invalid dropped paths list.');
     }
-    const safePaths = paths.filter(
-      (p): p is string => typeof p === 'string' && p.trim() !== '' && !isUncPath(p)
-    );
+    const safePaths = paths.filter((p): p is string => {
+      if (typeof p !== 'string' || p.trim() === '' || isUncPath(p)) return false;
+      if (!path.isAbsolute(p)) return false;
+      const resolved = path.resolve(p);
+      if (path.parse(resolved).root.toLowerCase() === resolved.toLowerCase()) {
+        return false;
+      }
+      if (/(?:^|[\\/])\.referencer(?:$|[\\/])/i.test(resolved)) {
+        return false;
+      }
+      return true;
+    });
     const items = await statFilesForStaging(safePaths);
     accessGuard.approveDraftPaths(items);
     return items;
@@ -756,7 +982,7 @@ function registerIpcHandlers() {
       (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null);
     const opts: Electron.OpenDialogOptions = {
       properties: ['openDirectory'],
-      title: 'Select Folder to Import Progress From',
+      title: 'Select Folder to Import',
     };
     const result = win
       ? await dialog.showOpenDialog(win, opts)
@@ -770,37 +996,48 @@ function registerIpcHandlers() {
     return tree;
   });
 
-  ipcMain.handle('import:scanDroppedFolder', async (_event, folderPath: string) => {
-    const tree = await scanFolderForImport(folderPath);
-    accessGuard.approveDraftPaths(collectScannedFileSources(tree.root));
-    return tree;
+  ipcMain.handle('history:list', async (_event, rootPath: string, baseId?: string) => {
+    await assertAuthorizedRoot(rootPath);
+    return loadHistory(rootPath, baseId);
   });
 
-  ipcMain.handle('history:list', async (_event, rootPath: string) => {
-    await assertAuthorizedRoot(rootPath);
-    return loadHistory(rootPath);
-  });
-
-  ipcMain.handle('history:undo', async (_event, rootPath: string, batchId: string) => {
-    await assertAuthorizedRoot(rootPath);
-    if (!batchId || typeof batchId !== 'string') {
-      throw new Error('Invalid batch ID.');
+  ipcMain.handle(
+    'history:undo',
+    async (_event, rootPath: string, batchId: string, baseId?: string) => {
+      await assertAuthorizedRoot(rootPath);
+      if (!batchId || typeof batchId !== 'string') {
+        throw new Error('Invalid batch ID.');
+      }
+      try {
+        return await undoTransactionBatch(rootPath, batchId, baseId);
+      } finally {
+        clearPdfPreviewTokens();
+      }
     }
-    clearPdfPreviewTokens();
-    return undoTransactionBatch(rootPath, batchId);
-  });
+  );
+
+  const resolveAuthoritativeBaseWorkspace = async (
+    workspace: WorkspaceConfig
+  ): Promise<WorkspaceConfig> => {
+    assertValidWorkspacePayload(workspace);
+    await assertAuthorizedRoot(workspace.rootPath);
+    const persisted = await loadWorkspace(workspace.rootPath, workspace.activeBaseId);
+    return {
+      ...workspace,
+      rootPath: persisted.rootPath,
+      activeBaseId: persisted.activeBaseId,
+      baseFolderName: persisted.baseFolderName,
+    };
+  };
 
   ipcMain.handle('fs:openBaseFolder', async (_event, workspace: WorkspaceConfig) => {
-    if (!workspace || typeof workspace !== 'object') {
-      throw new Error('Invalid workspace payload.');
-    }
-    await assertAuthorizedRoot(workspace.rootPath);
-    const baseName = workspace.baseFolderName?.trim();
+    const authWs = await resolveAuthoritativeBaseWorkspace(workspace);
+    const baseName = authWs.baseFolderName?.trim();
     if (!baseName) {
       throw new Error('Base Folder is not set for this workspace.');
     }
-    const finalBase = getFinalBaseDir(workspace.rootPath, baseName);
-    const realDir = await assertOpenableDirectory(workspace.rootPath, finalBase);
+    const finalBase = getFinalBaseDir(authWs.rootPath, baseName);
+    const realDir = await assertOpenableDirectory(authWs.rootPath, finalBase);
     const openErr = await shell.openPath(realDir);
     if (openErr) {
       throw new Error(openErr);
@@ -822,9 +1059,9 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('draft:load', async (_event, rootPath: string) => {
+  ipcMain.handle('draft:load', async (_event, rootPath: string, baseId?: string) => {
     await assertAuthorizedRoot(rootPath);
-    const draft = await loadDraftState(rootPath);
+    const draft = await loadDraftState(rootPath, baseId);
     const approveSafeExistingLocal = async <T extends { sourcePath?: string }>(
       items: T[]
     ): Promise<T[]> => {
@@ -840,9 +1077,17 @@ function registerIpcHandlers() {
         if (real && isUncPath(real)) continue;
         if (real) {
           const st = await fs.stat(real).catch(() => null);
-          if (st?.isFile()) {
-            accessGuard.approveDraftPaths([{ sourcePath: sp }]);
+          if (!st?.isFile()) {
+            continue;
           }
+          accessGuard.approveDraftPaths([{ sourcePath: sp }]);
+        } else if (!linkTarget) {
+          // Approve non-symlink missing paths from persisted draft-state.json so finalize can
+          // skip them gracefully via SkippedFilesModal instead of aborting healthy siblings.
+          accessGuard.approveDraftPaths([{ sourcePath: sp }]);
+        } else {
+          // Drop broken non-UNC symlinks rather than leaving unapproved entries in draft
+          continue;
         }
         out.push(item);
       }
@@ -861,29 +1106,35 @@ function registerIpcHandlers() {
 
   ipcMain.handle(
     'draft:save',
-    async (_event, rootPath: string, draft: VirtualDraftState) => {
+    async (_event, rootPath: string, draft: VirtualDraftState, baseId?: string) => {
       await assertAuthorizedRoot(rootPath);
       if (!draft || typeof draft !== 'object') {
         throw new Error('Invalid draft payload.');
       }
       const safeDraft = await accessGuard.filterDraftToApprovedSources(rootPath, draft);
-      await saveDraftState(rootPath, safeDraft);
+      await saveDraftState(rootPath, safeDraft, baseId);
     }
   );
+
+  const assertValidWorkspacePayload = (workspace: WorkspaceConfig) => {
+    if (!workspace || typeof workspace !== 'object') {
+      throw new Error('Invalid workspace payload.');
+    }
+  };
 
   ipcMain.handle(
     'explorer:listFinalized',
     async (_event, workspace: WorkspaceConfig, relDir: string) => {
-      await assertAuthorizedRoot(workspace.rootPath);
-      return listFinalizedDirectory(workspace, relDir);
+      const authWs = await resolveAuthoritativeBaseWorkspace(workspace);
+      return listFinalizedDirectory(authWs, relDir);
     }
   );
 
   ipcMain.handle(
     'explorer:listFinalizedSubtree',
     async (_event, workspace: WorkspaceConfig, relDir: string) => {
-      await assertAuthorizedRoot(workspace.rootPath);
-      return collectFinalizedSubtree(workspace, relDir);
+      const authWs = await resolveAuthoritativeBaseWorkspace(workspace);
+      return collectFinalizedSubtree(authWs, relDir);
     }
   );
 
@@ -896,14 +1147,18 @@ function registerIpcHandlers() {
       origin: 'draft' | 'finalized',
       sourcePath?: string
     ) => {
-      await assertAuthorizedRoot(workspace.rootPath);
+      const authWs = await resolveAuthoritativeBaseWorkspace(workspace);
       if (origin !== 'draft' && origin !== 'finalized') {
         throw new Error('Invalid explorer item origin.');
       }
       if (origin === 'draft') {
-        await assertApprovedDraftSource(workspace, sourcePath);
+        await assertApprovedDraftSource(authWs, sourcePath);
       }
-      const abs = await resolveOpenableItemAbs(workspace, relPath, origin, sourcePath);
+      const abs = await resolveOpenableItemAbs(authWs, relPath, origin, sourcePath);
+      const linkTarget = await fs.readlink(abs).catch(() => null);
+      if (linkTarget && isUncPath(linkTarget)) {
+        throw new Error('Opening remote network paths is blocked.');
+      }
       const realAbs = await fs.realpath(abs);
       if (isUncPath(realAbs)) {
         throw new Error('Opening remote network paths is blocked.');
@@ -925,6 +1180,79 @@ function registerIpcHandlers() {
     }
   );
 
+  const handleExplorerPreviewRequest = async (
+    workspace: WorkspaceConfig,
+    relPath: string,
+    origin: 'draft' | 'finalized',
+    sourcePath: string | undefined,
+    detailMode: PreviewDetailMode,
+    warmBuffer: boolean
+  ) => {
+    const authWs = await resolveAuthoritativeBaseWorkspace(workspace);
+    if (origin !== 'draft' && origin !== 'finalized') {
+      throw new Error('Invalid explorer item origin.');
+    }
+    if (origin === 'draft') {
+      await assertApprovedDraftSource(authWs, sourcePath);
+    }
+    const finalBase =
+      origin === 'finalized' && authWs.baseFolderName
+        ? getFinalBaseDir(authWs.rootPath, authWs.baseFolderName)
+        : undefined;
+    const res = await readExplorerItemPreview(
+      authWs,
+      relPath,
+      origin,
+      sourcePath,
+      (absPath, sizeBytes, mtimeMs) =>
+        registerStreamPreviewToken(
+          'pdf',
+          absPath,
+          'application/pdf',
+          finalBase,
+          sizeBytes,
+          mtimeMs
+        ),
+      detailMode === 'full' ? 'full' : 'focused',
+      (absPath, mimeType, sizeBytes, mtimeMs) =>
+        registerStreamPreviewToken(
+          'media',
+          absPath,
+          mimeType,
+          finalBase,
+          sizeBytes,
+          mtimeMs
+        )
+    );
+    if (warmBuffer && res.kind === 'pdf' && res.previewUrl) {
+      try {
+        const token = new URL(res.previewUrl).pathname
+          .replace(/^\/+/, '')
+          .replace(/\.[^.]+$/, '');
+        const entry = previewStreamTokens.get(token);
+        if (entry && entry.sizeBytes != null && entry.mtimeMs != null) {
+          const sizeBytes = entry.sizeBytes;
+          const mtimeMs = entry.mtimeMs;
+          void fs
+            .readlink(entry.absPath)
+            .catch(() => null)
+            .then((linkTarget) => {
+              if (linkTarget && isUncPath(linkTarget)) return undefined;
+              return fs.realpath(entry.absPath).then((realAbs) =>
+                !isUncPath(realAbs)
+                  ? previewBufferCache.warm(realAbs, sizeBytes, mtimeMs)
+                  : undefined
+              );
+            })
+            .catch(() => {});
+        }
+      } catch {
+        // Ignore malformed preview URL during best-effort warm
+      }
+    }
+    return res;
+  };
+
   ipcMain.handle(
     'explorer:readPreview',
     async (
@@ -934,30 +1262,35 @@ function registerIpcHandlers() {
       origin: 'draft' | 'finalized',
       sourcePath?: string,
       detailMode: PreviewDetailMode = 'focused'
-    ) => {
-      await assertAuthorizedRoot(workspace.rootPath);
-      if (origin !== 'draft' && origin !== 'finalized') {
-        throw new Error('Invalid explorer item origin.');
-      }
-      if (origin === 'draft') {
-        await assertApprovedDraftSource(workspace, sourcePath);
-      }
-      const finalBase =
-        origin === 'finalized' && workspace.baseFolderName
-          ? getFinalBaseDir(workspace.rootPath, workspace.baseFolderName)
-          : undefined;
-      return readExplorerItemPreview(
+    ) =>
+      handleExplorerPreviewRequest(
         workspace,
         relPath,
         origin,
         sourcePath,
-        (absPath) =>
-          registerStreamPreviewToken('pdf', absPath, 'application/pdf', finalBase),
-        detailMode === 'full' ? 'full' : 'focused',
-        (absPath, mimeType) =>
-          registerStreamPreviewToken('media', absPath, mimeType, finalBase)
-      );
-    }
+        detailMode,
+        false
+      )
+  );
+
+  ipcMain.handle(
+    'explorer:warmPreview',
+    async (
+      _event,
+      workspace: WorkspaceConfig,
+      relPath: string,
+      origin: 'draft' | 'finalized',
+      sourcePath?: string,
+      detailMode: PreviewDetailMode = 'focused'
+    ) =>
+      handleExplorerPreviewRequest(
+        workspace,
+        relPath,
+        origin,
+        sourcePath,
+        detailMode,
+        true
+      )
   );
 
   ipcMain.handle(
@@ -972,14 +1305,14 @@ function registerIpcHandlers() {
         mtimeMs: number;
       }>
     ) => {
-      await assertAuthorizedRoot(workspace.rootPath);
+      const authWs = await resolveAuthoritativeBaseWorkspace(workspace);
       if (!Array.isArray(draftFiles)) {
         throw new Error('Invalid draft files list.');
       }
       for (const item of draftFiles) {
-        await assertApprovedDraftSource(workspace, item?.sourcePath);
+        await assertApprovedDraftSource(authWs, item?.sourcePath);
       }
-      return findDuplicateDraftFiles(workspace, draftFiles);
+      return findDuplicateDraftFiles(authWs, draftFiles);
     }
   );
 
@@ -991,13 +1324,16 @@ function registerIpcHandlers() {
       draft: VirtualDraftState,
       format: IndexExportFormat
     ) => {
-      await assertAuthorizedRoot(workspace.rootPath);
+      const authWs = await resolveAuthoritativeBaseWorkspace(workspace);
+      if (format !== 'csv' && format !== 'markdown') {
+        throw new Error('Invalid index export format.');
+      }
       const { content, defaultFileName, fileCount } =
-        await generateWorkspaceIndexContent(workspace, draft, format);
+        await generateWorkspaceIndexContent(authWs, draft, format);
       const win = BrowserWindow.fromWebContents(event.sender);
       const opts: Electron.SaveDialogOptions = {
         title: `Export File Index (${format.toUpperCase()})`,
-        defaultPath: path.join(workspace.rootPath, defaultFileName),
+        defaultPath: path.join(authWs.rootPath, defaultFileName),
         filters:
           format === 'csv'
             ? [{ name: 'CSV Spreadsheet', extensions: ['csv'] }]
@@ -1022,10 +1358,7 @@ function registerIpcHandlers() {
       mode: OperationMode,
       payload: VirtualFinalizePayload
     ) => {
-      if (!workspace || typeof workspace !== 'object') {
-        throw new Error('Invalid workspace payload.');
-      }
-      await assertAuthorizedRoot(workspace.rootPath);
+      const authWs = await resolveAuthoritativeBaseWorkspace(workspace);
       if (mode !== 'move' && mode !== 'copy') {
         throw new Error('Invalid finalize operation mode.');
       }
@@ -1033,14 +1366,17 @@ function registerIpcHandlers() {
         throw new Error('Invalid finalize payload.');
       }
       for (const file of payload.files) {
-        await assertApprovedDraftSource(workspace, file?.sourcePath);
+        await assertApprovedDraftSource(authWs, file?.sourcePath);
       }
-      clearPdfPreviewTokens();
-      return finalizeVirtualDraftToBase(workspace, mode, payload, (progress) => {
-        if (!event.sender.isDestroyed()) {
-          event.sender.send('explorer:finalizeProgress', progress);
-        }
-      });
+      try {
+        return await finalizeVirtualDraftToBase(authWs, mode, payload, (progress) => {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('explorer:finalizeProgress', progress);
+          }
+        });
+      } finally {
+        clearPdfPreviewTokens();
+      }
     }
   );
 }

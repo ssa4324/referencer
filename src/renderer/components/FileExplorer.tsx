@@ -195,6 +195,8 @@ export function FileExplorer({
   const selectedDraftFileEntries = selectedDraftEntries.filter((e) => !e.isDir);
   const singleSelected =
     activeSelectedEntries.length === 1 ? activeSelectedEntries[0] : null;
+  const singleSelectedRef = useRef<ExplorerEntry | null>(singleSelected);
+  singleSelectedRef.current = singleSelected;
 
   const openQuickPreview = useCallback(
     async (entry: ExplorerEntry, detailMode: PreviewDetailMode = 'focused') => {
@@ -202,13 +204,18 @@ export function FileExplorer({
       if (entry.isDir || !readPreview) return;
       const reqId = ++previewReqIdRef.current;
       setPreviewDetailMode(detailMode);
-      setPreviewState({
+      setPreviewState((prev) => ({
         isOpen: true,
         entry,
-        result: null,
+        result:
+          prev.isOpen &&
+          prev.entry?.relPath === entry.relPath &&
+          prev.entry?.origin === entry.origin
+            ? prev.result
+            : null,
         loading: true,
         error: null,
-      });
+      }));
       try {
         const res = await readPreview(entry, detailMode);
         if (previewReqIdRef.current !== reqId) return;
@@ -237,6 +244,9 @@ export function FileExplorer({
     previewReqIdRef.current += 1;
     setIsPreviewExpanded(false);
     setPreviewState((prev) => ({ ...prev, isOpen: false }));
+    requestAnimationFrame(() => {
+      asideRef.current?.focus({ preventScroll: true });
+    });
   };
 
   useEffect(() => {
@@ -561,6 +571,28 @@ export function FileExplorer({
       return false;
     }
 
+    if (e.altKey && !mod && !e.shiftKey && e.key.toLowerCase() === 'v') {
+      if (previewState.isOpen) {
+        e.preventDefault();
+        document
+          .querySelector<HTMLElement>('[data-keyboard-region="preview"]')
+          ?.focus({ preventScroll: true });
+        return true;
+      }
+      if (singleSelected && !singleSelected.isDir && onReadPreview) {
+        e.preventDefault();
+        void openQuickPreview(singleSelected).then(() => {
+          requestAnimationFrame(() => {
+            document
+              .querySelector<HTMLElement>('[data-keyboard-region="preview"]')
+              ?.focus({ preventScroll: true });
+          });
+        });
+        return true;
+      }
+      return false;
+    }
+
     if (e.altKey && e.key === 'ArrowLeft') {
       e.preventDefault();
       goBack();
@@ -703,6 +735,7 @@ export function FileExplorer({
   useEffect(() => {
     if (!isActive) return;
     const raf = requestAnimationFrame(() => {
+      if (document.querySelector('[role="dialog"], .fixed.inset-0')) return;
       asideRef.current?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(raf);
@@ -720,12 +753,33 @@ export function FileExplorer({
         return;
       }
       if (explorerKeyHandlerRef.current(e)) {
-        asideRef.current?.focus({ preventScroll: true });
+        if (!(e.altKey && e.key.toLowerCase() === 'v')) {
+          asideRef.current?.focus({ preventScroll: true });
+        }
       }
     };
     window.addEventListener('keydown', onWindowKeyDown);
-    return () => window.removeEventListener('keydown', onWindowKeyDown);
-  }, [isActive]);
+    const onFocusExplorerPreview = () => {
+      const target = singleSelectedRef.current;
+      if (target && !target.isDir && onReadPreviewRef.current) {
+        void openQuickPreview(target).then(() => {
+          requestAnimationFrame(() => {
+            document
+              .querySelector<HTMLElement>('[data-keyboard-region="preview"]')
+              ?.focus({ preventScroll: true });
+          });
+        });
+      }
+    };
+    window.addEventListener('referencer:focus-explorer-preview', onFocusExplorerPreview);
+    return () => {
+      window.removeEventListener('keydown', onWindowKeyDown);
+      window.removeEventListener(
+        'referencer:focus-explorer-preview',
+        onFocusExplorerPreview
+      );
+    };
+  }, [isActive, openQuickPreview]);
 
   const hasDraftEntries = draftFileCount > 0 || entries.some((e) => e.origin === 'draft');
 
@@ -875,7 +929,10 @@ export function FileExplorer({
                   <span>Export Index</span>
                 </button>
                 {exportMenuOpen && (
-                  <div className="absolute right-0 z-50 mt-1 w-36 rounded-lg border border-slate-700 bg-slate-900 py-1 text-xs text-slate-200 shadow-2xl">
+                  <div
+                    role="menu"
+                    className="absolute right-0 z-50 mt-1 w-36 rounded-lg border border-slate-700 bg-slate-900 py-1 text-xs text-slate-200 shadow-2xl"
+                  >
                     <button
                       type="button"
                       onClick={() => {
@@ -1363,6 +1420,7 @@ export function FileExplorer({
       {/* Context Menu */}
       {contextMenu && (
         <div
+          role="menu"
           onClick={(e) => e.stopPropagation()}
           style={{
             top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 220)),

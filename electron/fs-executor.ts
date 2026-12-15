@@ -283,13 +283,14 @@ async function assertContainedInWorkspace(
 
 export async function undoTransactionBatch(
   rootPath: string,
-  batchId: string
+  batchId: string,
+  baseId?: string
 ): Promise<TransactionBatch[]> {
   const releaseLock = acquireWorkspaceMutationLock(rootPath, 'undo or finalize');
 
   try {
     const realRoot = await resolveRealWithAncestor(rootPath).catch(() => path.resolve(rootPath));
-    const history = await loadHistory(rootPath);
+    const history = await loadHistory(rootPath, baseId);
     const targetIdx = history.findIndex((b) => b.id === batchId);
     if (targetIdx === -1) {
       throw new Error(`Transaction batch "${batchId}" not found.`);
@@ -309,6 +310,12 @@ export async function undoTransactionBatch(
         const sourceLink = await fs.readlink(item.sourcePath).catch(() => null);
         if (sourceLink && isUncPath(sourceLink)) {
           throw new Error('Refusing to restore to a remote UNC symlink.');
+        }
+        const realParent = await resolveRealWithAncestor(
+          path.dirname(item.sourcePath)
+        ).catch(() => null);
+        if (!realParent || isUncPath(realParent)) {
+          throw new Error('Refusing to restore through a remote UNC symlink.');
         }
       }
       if (!(await pathExists(item.targetPath))) {
@@ -367,12 +374,15 @@ export async function undoTransactionBatch(
 
     let updatedHistory: TransactionBatch[];
     try {
-      updatedHistory = await updateHistory(rootPath, (latestHistory) =>
-        latestHistory.map((b) =>
-          b.id === batchId
-            ? { ...b, reverted: true, revertedAtIso: new Date().toISOString() }
-            : b
-        )
+      updatedHistory = await updateHistory(
+        rootPath,
+        (latestHistory) =>
+          latestHistory.map((b) =>
+            b.id === batchId
+              ? { ...b, reverted: true, revertedAtIso: new Date().toISOString() }
+              : b
+          ),
+        baseId
       );
     } catch (histErr) {
       await rollbackOperations();

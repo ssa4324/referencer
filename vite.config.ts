@@ -11,14 +11,33 @@ const appVersion = pkgJson.version || '1.0.0';
 
 const PRODUCTION_CSP = [
   "default-src 'self' blob:",
-  "script-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "worker-src 'self' blob:",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: referencer-preview:",
   "frame-src 'self' referencer-preview: blob:",
-  "connect-src 'self'",
+  "connect-src 'self' referencer-preview:",
   "object-src 'none'",
   "base-uri 'self'",
 ].join('; ');
+
+function copyPdfJsAssetsPlugin(): Plugin {
+  return {
+    name: 'referencer-copy-pdfjs-assets',
+    apply: 'build',
+    async writeBundle() {
+      const srcRoot = path.resolve(__dirname, 'node_modules/pdfjs-dist');
+      const destRoot = path.resolve(__dirname, 'dist/pdfjs');
+      for (const dir of ['cmaps', 'standard_fonts', 'wasm', 'iccs']) {
+        const srcDir = path.join(srcRoot, dir);
+        const destDir = path.join(destRoot, dir);
+        if (fs.existsSync(srcDir)) {
+          await fs.promises.cp(srcDir, destDir, { recursive: true, force: true });
+        }
+      }
+    },
+  };
+}
 
 function productionCspPlugin(): Plugin {
   return {
@@ -32,7 +51,7 @@ function productionCspPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), productionCspPlugin()],
+  plugins: [react(), tailwindcss(), productionCspPlugin(), copyPdfJsAssetsPlugin()],
   base: './',
   define: {
     __APP_VERSION__: JSON.stringify(appVersion),

@@ -118,6 +118,7 @@ export interface DetectedReferencedFile {
   origStem: string;
   codeSeparator: CodeSeparator;
   wasZeroPadded?: boolean;
+  hasMixedSeparator?: boolean;
   isBorderline: boolean;
   borderlineReason?: string;
   promotedByUser: boolean;
@@ -160,12 +161,24 @@ export interface UntrustedSubtreeInfo {
 export interface ImportDetectOptions {
   modeOverride?: ImportDetectMode;
   rootIndexOverride?: number;
+  /** Optional explicit index overrides keyed by normalized `relPath` (lowercase) for class-level folders in Base Folder (`org-root`) mode. */
+  folderIndexOverrides?: Record<string, number>;
   targetParentId?: string | null;
   demotedNodeIds?: Iterable<string>;
   demotedFileIds?: Iterable<string>;
   promotedFileIds?: Iterable<string>;
   schemaId?: string;
   schemaName?: string;
+}
+
+export interface BaseFolderClassCandidate {
+  relPath: string;
+  name: string;
+  absPath: string;
+  alreadyIndexed: boolean;
+  parsedIndex: number | null;
+  containsIndexedBranches: boolean;
+  fileCount: number;
 }
 
 export interface ImportDetectionStats {
@@ -515,6 +528,8 @@ function inferBranchSeparatorForRoot(
   const segStr = String(rootParsed.segments[0]);
   const singleFileRe = new RegExp(`^0*${escapeRegExp(segStr)}([.\\-_])(\\d+)(?:[._\\-\\s]|$)`);
   for (const file of rootDir.files) {
+    const tokens = parseLeadingNumericTokens(file.stem);
+    if (tokens && isLeadingCalendarDateSegments(tokens.segments)) continue;
     const m = singleFileRe.exec(file.stem);
     if (!m) continue;
     const sep = m[1];
@@ -775,7 +790,7 @@ function classifyLeafStem(
     .some((s) => s.length > 1 && s.startsWith('0'));
   const seqPadding = 1;
 
-  if (isDateLikeToken(seqStr)) {
+  if (isDateLikeToken(seqStr) || isLeadingCalendarDateSegments(tokens.segments)) {
     return {
       kind: 'date-like-prefix',
       parsedSeq: seq,
@@ -997,6 +1012,56 @@ function inferSchemaTemplate(
 // Main Detection Function
 // ---------------------------------------------------------------------------
 
+function makeSyntheticRootPrefix(rawName: string, index: number): ParsedFolderPrefix {
+  return {
+    segments: [index],
+    segmentPaddings: [1],
+    code: String(index),
+    codeSeparator: null,
+    delimiterAfterCode: '. ',
+    name: rawName.trim() || 'Imported',
+  };
+}
+
+function subtreeHasSingleSegmentIndexedBranch(dir: ScannedImportDir): boolean {
+  for (const sub of dir.subdirs) {
+    const inspected = inspectFolderPrefix(sub.name);
+    if (inspected.status === 'valid' && inspected.parsed.segments.length === 1) {
+      return true;
+    }
+    if (subtreeHasSingleSegmentIndexedBranch(sub)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Inspects direct class-level subfolders inside a scanned Base Folder so the UI
+ * can prompt for index numbers only on folders that are not already indexed.
+ */
+export function inspectBaseFolderClassCandidates(
+  scanned: ScannedImportTree
+): BaseFolderClassCandidate[] {
+  return scanned.root.subdirs.map((sub) => {
+    const inspected = inspectFolderPrefix(sub.name);
+    const alreadyIndexed =
+      inspected.status === 'valid' && inspected.parsed.segments.length === 1;
+    const parsedIndex = alreadyIndexed ? inspected.parsed.segments[0] : null;
+    return {
+      relPath: normalizeRel(sub.relPath),
+      name: sub.name,
+      absPath: sub.absPath,
+      alreadyIndexed,
+      parsedIndex,
+      containsIndexedBranches: alreadyIndexed
+        ? false
+        : subtreeHasSingleSegmentIndexedBranch(sub),
+      fileCount: countAllFilesInSubtree(sub),
+    };
+  });
+}
+
 /**
  * Pure, deterministic detector that analyzes a scanned directory tree,
  * classifies valid vs untrusted folders, classifies leaf files into
@@ -1011,11 +1076,30 @@ export function detectImportProgress(
   const demotedFileIds = new Set(options.demotedFileIds ?? []);
   const promotedFileIds = new Set(options.promotedFileIds ?? []);
 
+  const normalizedFolderOverrides = new Map<string, number>();
+  if (options.folderIndexOverrides) {
+    for (const [rawKey, rawVal] of Object.entries(options.folderIndexOverrides)) {
+      if (typeof rawVal === 'number' && Number.isFinite(rawVal) && rawVal >= 0) {
+        normalizedFolderOverrides.set(
+          normalizeRel(rawKey).toLowerCase(),
+          Math.floor(rawVal)
+        );
+      }
+    }
+  }
+
   const rootParsed = parseIndexedFolderName(scanned.root.name);
+  const validRootOverride =
+    options.rootIndexOverride !== undefined &&
+    Number.isFinite(options.rootIndexOverride) &&
+    options.rootIndexOverride >= 0
+      ? Math.floor(options.rootIndexOverride)
+      : undefined;
+
   const mode: ImportDetectMode =
     options.modeOverride === 'org-root'
       ? 'org-root'
-      : options.modeOverride === 'single-branch' && rootParsed
+      : options.modeOverride === 'single-branch'
         ? 'single-branch'
         : rootParsed
           ? 'single-branch'
@@ -1028,34 +1112,68 @@ export function detectImportProgress(
   const branchSepCounts: Record<CodeSeparator, number> = { '.': 0, '-': 0, _: 0 };
   let explicitSepCount = 0;
 
-  if (mode === 'single-branch' && rootParsed) {
-    const branch = buildAcceptedBranch(
-      scanned.root,
-      rootParsed,
-      options.rootIndexOverride,
-      demotedNodeIds
-    );
-    if (branch) {
-      rootNodes.push(branch.rootNode);
-      untrustedSubtrees.push(...branch.untrusted);
-      for (const [k, v] of branch.dirToNodeId.entries()) dirToNodeId.set(k, v);
-      if (branch.hasExplicitSeparator) {
-        branchSepCounts[branch.rootNode.codeSeparator] += 1;
-        explicitSepCount += 1;
+  if (mode === 'single-branch') {
+    const effectiveRootParsed =
+      rootParsed ??
+      (validRootOverride !== undefined
+        ? makeSyntheticRootPrefix(scanned.root.name, validRootOverride)
+        : null);
+    if (effectiveRootParsed) {
+      const branch = buildAcceptedBranch(
+        scanned.root,
+        effectiveRootParsed,
+        validRootOverride,
+        demotedNodeIds
+      );
+      if (branch) {
+        rootNodes.push(branch.rootNode);
+        untrustedSubtrees.push(...branch.untrusted);
+        for (const [k, v] of branch.dirToNodeId.entries()) dirToNodeId.set(k, v);
+        if (branch.hasExplicitSeparator) {
+          branchSepCounts[branch.rootNode.codeSeparator] += 1;
+          explicitSepCount += 1;
+        }
       }
     }
   } else {
-    const candidateRoots: Array<{ dir: ScannedImportDir; parsed: ParsedFolderPrefix }> = [];
+    const candidateRoots: Array<{
+      dir: ScannedImportDir;
+      parsed: ParsedFolderPrefix;
+      indexOverride?: number;
+    }> = [];
 
     const discoverOrgRootBranches = (
       dir: ScannedImportDir,
-      ancestorRels: string[]
+      ancestorRels: string[],
+      isScannedRootLevel: boolean
     ): { foundAny: boolean; localUntrusted: UntrustedSubtreeInfo[] } => {
       let foundAny = false;
       const localUntrusted: UntrustedSubtreeInfo[] = [];
 
       for (const sub of dir.subdirs) {
+        const subRel = normalizeRel(sub.relPath);
         const inspected = inspectFolderPrefix(sub.name);
+        const overrideIdx = isScannedRootLevel
+          ? normalizedFolderOverrides.get(subRel.toLowerCase())
+          : undefined;
+
+        if (overrideIdx !== undefined) {
+          const effectiveParsed =
+            inspected.status === 'valid' && inspected.parsed.segments.length === 1
+              ? inspected.parsed
+              : makeSyntheticRootPrefix(sub.name, overrideIdx);
+          candidateRoots.push({
+            dir: sub,
+            parsed: effectiveParsed,
+            indexOverride: overrideIdx,
+          });
+          foundAny = true;
+          for (const anc of ancestorRels) {
+            orgWrapperDirLowers.add(anc.toLowerCase());
+          }
+          continue;
+        }
+
         if (inspected.status === 'valid' && inspected.parsed.segments.length === 1) {
           candidateRoots.push({ dir: sub, parsed: inspected.parsed });
           foundAny = true;
@@ -1066,7 +1184,7 @@ export function detectImportProgress(
         }
         if (inspected.status === 'valid' && inspected.parsed.segments.length > 1) {
           localUntrusted.push({
-            relPath: normalizeRel(sub.relPath),
+            relPath: subRel,
             name: sub.name,
             reason: 'orphan-multi-segment-root',
             fileCount: countAllFilesInSubtree(sub),
@@ -1074,8 +1192,11 @@ export function detectImportProgress(
           continue;
         }
 
-        const subRel = normalizeRel(sub.relPath);
-        const childRes = discoverOrgRootBranches(sub, [...ancestorRels, subRel]);
+        const childRes = discoverOrgRootBranches(
+          sub,
+          [...ancestorRels, subRel],
+          false
+        );
         if (childRes.foundAny) {
           foundAny = true;
           orgWrapperDirLowers.add(subRel.toLowerCase());
@@ -1093,17 +1214,17 @@ export function detectImportProgress(
       return { foundAny, localUntrusted };
     };
 
-    const topDiscovery = discoverOrgRootBranches(scanned.root, []);
+    const topDiscovery = discoverOrgRootBranches(scanned.root, [], true);
     untrustedSubtrees.push(...topDiscovery.localUntrusted);
 
     const singleRootOverride =
-      candidateRoots.length === 1 ? options.rootIndexOverride : undefined;
+      candidateRoots.length === 1 ? validRootOverride : undefined;
 
-    for (const { dir, parsed } of candidateRoots) {
+    for (const { dir, parsed, indexOverride } of candidateRoots) {
       const branch = buildAcceptedBranch(
         dir,
         parsed,
-        singleRootOverride,
+        indexOverride ?? singleRootOverride,
         demotedNodeIds
       );
       if (branch) {
@@ -1236,6 +1357,7 @@ export function detectImportProgress(
             origStem: cls.origStem ?? file.stem,
             codeSeparator: activeNode.codeSeparator,
             wasZeroPadded: cls.wasZeroPadded,
+            hasMixedSeparator: cls.kind === 'mixed-separator',
             isBorderline: true,
             borderlineReason: cls.kind,
             promotedByUser: true,
@@ -1470,7 +1592,8 @@ function resolveTargetFileName(
     !forceSeparatorConvert &&
     file.codeSeparator === targetSeparator &&
     targetCode === file.diskNodeCode &&
-    !file.wasZeroPadded
+    !file.wasZeroPadded &&
+    !file.hasMixedSeparator
   ) {
     return file.name;
   }
@@ -1619,9 +1742,7 @@ function extractSeqFromExistingFileName(
   fileBlocks: SchemaBlock[],
   separator: string
 ): number | null {
-  const dotIdx = fileName.lastIndexOf('.');
-  const stem = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName;
-  const seq = extractExistingMaxSeq([stem], nodeCode, fileBlocks, separator);
+  const seq = extractExistingMaxSeq([fileName], nodeCode, fileBlocks, separator);
   return seq > 0 ? seq : null;
 }
 
@@ -1918,6 +2039,11 @@ export function buildImportMergePlan(
   const chosenClassResolutions = options.resolutions?.classResolutions ?? {};
   const chosenFileResolutions = options.resolutions?.fileResolutions ?? {};
 
+  const resolvedTargetParentId =
+    targetParentId !== null && findNode(workspace.tree, targetParentId)
+      ? targetParentId
+      : null;
+
   const separatorMismatch: ImportSeparatorMismatch | null =
     detection.hasExplicitSeparator &&
     detection.inferredCodeSeparator !== workspace.codeSeparator
@@ -1932,6 +2058,18 @@ export function buildImportMergePlan(
       : null;
 
   const classConflicts: ImportClassConflict[] = [];
+  const usedPreviewNodeIds = new Set<string>();
+  collectUsedNodeIds(workspace.tree, usedPreviewNodeIds);
+  const allocatePreviewNodeId = (rawId: string): string => {
+    let id = rawId;
+    if (usedPreviewNodeIds.has(id)) {
+      let suffix = 2;
+      while (usedPreviewNodeIds.has(`${id}_${suffix}`)) suffix += 1;
+      id = `${id}_${suffix}`;
+    }
+    usedPreviewNodeIds.add(id);
+    return id;
+  };
 
   const buildPreviewNewBranch = (
     imp: DetectedClassNode,
@@ -1940,16 +2078,17 @@ export function buildImportMergePlan(
     sep: string
   ): ImportTreePreviewNode => {
     const code = parentCode ? `${parentCode}${sep}${imp.index}` : String(imp.index);
+    const allocatedId = allocatePreviewNodeId(imp.id);
     return {
-      previewId: `new:${imp.id}`,
+      previewId: `new:${allocatedId}`,
       status: 'new',
-      nodeId: imp.id,
+      nodeId: allocatedId,
       parentId,
       index: imp.index,
       name: imp.name,
       code,
       importedNode: imp,
-      children: buildPreviewList([], imp.children, imp.id, code),
+      children: buildPreviewList([], imp.children, allocatedId, code),
     };
   };
 
@@ -1979,10 +2118,11 @@ export function buildImportMergePlan(
 
   const toSyntheticClassNode = (
     imp: DetectedClassNode,
+    allocatedId: string,
     pId: string | null,
     idx: number
   ): ClassNode => ({
-    id: imp.id,
+    id: allocatedId,
     parentId: pId,
     index: idx,
     name: imp.name,
@@ -1991,8 +2131,21 @@ export function buildImportMergePlan(
     folderPattern: null,
     filePattern: null,
     seqPadding: 1,
-    children: imp.children.map((c) => toSyntheticClassNode(c, imp.id, c.index)),
+    children: [],
   });
+
+  const upsertClassConflict = (
+    entry: ImportClassConflict
+  ): void => {
+    const existingIdx = classConflicts.findIndex(
+      (c) => c.conflictId === entry.conflictId
+    );
+    if (existingIdx !== -1) {
+      classConflicts[existingIdx] = entry;
+    } else {
+      classConflicts.push(entry);
+    }
+  };
 
   const buildPreviewList = (
     existingList: ClassNode[],
@@ -2038,7 +2191,7 @@ export function buildImportMergePlan(
         const newNode = buildPreviewNewBranch(imp, parentId, parentCode, effectiveSep);
         const pIdx = previewNodes.push(newNode) - 1;
         claimedByIndex.set(imp.index, {
-          node: toSyntheticClassNode(imp, parentId, imp.index),
+          node: toSyntheticClassNode(imp, newNode.nodeId, parentId, imp.index),
           previewIdx: pIdx,
           fromExisting: false,
           mergedImportedChildren: [...imp.children],
@@ -2101,7 +2254,7 @@ export function buildImportMergePlan(
         allocatedIndices.add(suggestedReindex);
       }
 
-      classConflicts.push({
+      upsertClassConflict({
         conflictId,
         parentId,
         existingNode: existingMatch,
@@ -2138,7 +2291,7 @@ export function buildImportMergePlan(
             conflictId,
           }) - 1;
         claimedByIndex.set(suggestedReindex, {
-          node: toSyntheticClassNode(imp, parentId, suggestedReindex),
+          node: toSyntheticClassNode(imp, reindexedBranch.nodeId, parentId, suggestedReindex),
           previewIdx: pIdx,
           fromExisting: false,
           mergedImportedChildren: [...imp.children],
@@ -2210,9 +2363,17 @@ export function buildImportMergePlan(
         continue;
       }
 
-      // Unresolved conflict
-      const children = imp.children.map((c) =>
-        buildPreviewNewBranch(c, imp.id, code, effectiveSep)
+      // Unresolved conflict: still recurse into imported children using projected parent ID
+      // so intra-scan child conflicts are surfaced cleanly in preview and plan.
+      const projectedUnresolvedParentId =
+        defaultClassRes === 'reindex'
+          ? allocatePreviewNodeId(imp.id)
+          : existingMatch.id;
+      const children = buildPreviewList(
+        defaultClassRes === 'reindex' ? [] : existingMatch.children,
+        imp.children,
+        projectedUnresolvedParentId,
+        code
       );
 
       writeClaimedPreview({
@@ -2248,7 +2409,7 @@ export function buildImportMergePlan(
   ): ImportTreePreviewNode[] => {
     return nodes.map((n) => {
       const code = parentCode ? `${parentCode}${effectiveSep}${n.index}` : String(n.index);
-      if (n.id === targetParentId) {
+      if (n.id === resolvedTargetParentId) {
         return {
           previewId: `existing:${n.id}`,
           status: 'existing',
@@ -2276,7 +2437,7 @@ export function buildImportMergePlan(
   };
 
   const treePreview =
-    targetParentId === null
+    resolvedTargetParentId === null
       ? buildPreviewList(workspace.tree, detection.rootNodes, null, '')
       : buildFullTreePreview(workspace.tree, '');
 
@@ -2297,7 +2458,7 @@ export function buildImportMergePlan(
   } = mergeImportedSubtreeIntoWorkspace(
     effectiveWorkspaceForProjection,
     detection,
-    targetParentId,
+    resolvedTargetParentId,
     attachInferredSchema,
     projectedClassResolutions,
     defaultClassRes
@@ -2732,7 +2893,7 @@ export function applyImportMergePlan(
       relPath: finalRelPath,
       sourcePath: refFile.sourcePath,
       targetNodeId,
-      originalName: refFile.origStem || refFile.stem,
+      originalName: refFile.origStem,
       ext: refFile.ext,
       sizeBytes: refFile.sizeBytes,
       mtimeMs: refFile.mtimeMs,
@@ -2753,7 +2914,7 @@ export function applyImportMergePlan(
       schemaByNodeId.set(targetNodeId, schema);
     }
 
-    const origForRender = refFile.origStem || refFile.stem;
+    const origForRender = refFile.origStem;
     const rendered = schema
       ? renderFileNameFromSchema(
           schema,

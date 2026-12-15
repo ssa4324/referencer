@@ -1,7 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import {
   ExternalLink,
   Eye,
+  Loader2,
   Maximize2,
   Minimize2,
   PanelRightClose,
@@ -11,6 +20,10 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type { ExplorerPreviewResult, PreviewDetailMode } from '../../core/types';
+
+const PdfPreviewCanvas = lazy(() =>
+  import('./PdfPreviewCanvas').then((m) => ({ default: m.PdfPreviewCanvas }))
+);
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -150,6 +163,7 @@ function getDefaultZoomForPreview(
   kind: ExplorerPreviewResult['kind'] | undefined,
   detailMode: PreviewDetailMode
 ): number {
+  if (kind === 'pdf') return detailMode === 'focused' ? 0.8 : 0.92;
   if (detailMode === 'full') return 1;
   if (kind === 'image') return 1.35;
   if (kind === 'text' || kind === 'excel' || kind === 'word' || kind === 'pptx') {
@@ -182,6 +196,9 @@ export function FilePreviewPanel({
   );
   const [renameActive, setRenameActive] = useState(false);
   const [renameDraft, setRenameDraft] = useState('');
+  const [isPreviewFocused, setIsPreviewFocused] = useState(false);
+  const previewRootRef = useRef<HTMLDivElement | null>(null);
+  const pdfKeyHandlerRef = useRef<((e: ReactKeyboardEvent) => boolean) | null>(null);
   const renameDoneRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
@@ -214,6 +231,12 @@ export function FilePreviewPanel({
     setRenameActive(false);
   }, [title]);
 
+  useEffect(() => {
+    if (preview?.kind !== 'pdf') {
+      pdfKeyHandlerRef.current = null;
+    }
+  }, [preview?.kind]);
+
   const adjustZoom = (delta: number) => {
     setZoom((z) => {
       const next = Math.round((z + delta) * 100) / 100;
@@ -233,6 +256,7 @@ export function FilePreviewPanel({
   const resultKind = preview?.kind;
   const supportsZoomControls =
     resultKind === 'image' ||
+    resultKind === 'pdf' ||
     resultKind === 'text' ||
     resultKind === 'excel' ||
     resultKind === 'word' ||
@@ -257,9 +281,134 @@ export function FilePreviewPanel({
     return () => el.removeEventListener('wheel', onNativeWheel);
   }, [supportsZoomControls, resultKind]);
 
+  const handlePreviewKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (renameActive) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+    if (e.altKey) return;
+
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (onClose) {
+        onClose();
+      } else {
+        const listEl =
+          document.querySelector<HTMLElement>('[data-keyboard-region="deck-list"]') ??
+          document.querySelector<HTMLElement>('[data-keyboard-region="explorer-list"]');
+        listEl?.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    if (supportsZoomControls && !e.ctrlKey && !e.metaKey) {
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        adjustZoom(0.15);
+        return;
+      }
+      if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        adjustZoom(-0.15);
+        return;
+      }
+      if (e.key === '0') {
+        e.preventDefault();
+        setZoom(getDefaultZoomForPreview(preview?.kind, detailMode));
+        return;
+      }
+    }
+
+    if (resultKind === 'excel' && preview?.kind === 'excel' && preview.sheets.length > 1) {
+      const sheetCount = preview.sheets.length;
+      if (
+        ((e.ctrlKey || e.metaKey) && e.key === 'PageDown') ||
+        (!e.ctrlKey && !e.metaKey && e.key === ']')
+      ) {
+        e.preventDefault();
+        setActiveExcelSheetIdx((idx) => Math.min(sheetCount - 1, idx + 1));
+        return;
+      }
+      if (
+        ((e.ctrlKey || e.metaKey) && e.key === 'PageUp') ||
+        (!e.ctrlKey && !e.metaKey && e.key === '[')
+      ) {
+        e.preventDefault();
+        setActiveExcelSheetIdx((idx) => Math.max(0, idx - 1));
+        return;
+      }
+    }
+
+    if (resultKind === 'pdf' && pdfKeyHandlerRef.current?.(e)) {
+      return;
+    }
+
+    const scroller =
+      resultKind === 'image'
+        ? scrollRef.current
+        : contentScrollRef.current ?? scrollRef.current;
+    if (!scroller) return;
+
+    const stepY = 56;
+    const stepX = 80;
+    const pageStep = Math.max(120, Math.round(scroller.clientHeight * 0.85));
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      scroller.scrollBy({ top: stepY });
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      scroller.scrollBy({ top: -stepY });
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      scroller.scrollBy({ left: stepX });
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      scroller.scrollBy({ left: -stepX });
+    } else if (e.key === 'PageDown' && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      scroller.scrollBy({ top: pageStep });
+    } else if (e.key === 'PageUp' && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      scroller.scrollBy({ top: -pageStep });
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      scroller.scrollTo({ top: 0, left: 0 });
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      scroller.scrollTo({ top: scroller.scrollHeight });
+    }
+  };
+
   if (!title && !loading) {
     return (
-      <div className="flex h-full flex-col bg-slate-900/60">
+      <div
+        ref={previewRootRef}
+        tabIndex={-1}
+        data-keyboard-region="preview"
+        data-keytip="V"
+        data-keytip-action="focus"
+        data-keytip-pos="top-left"
+        data-keytip-label="Focus Preview Pane"
+        onFocus={() => setIsPreviewFocused(true)}
+        onBlur={(e) => {
+          if (!previewRootRef.current?.contains(e.relatedTarget as Node | null)) {
+            setIsPreviewFocused(false);
+          }
+        }}
+        onKeyDown={handlePreviewKeyDown}
+        className={`flex h-full flex-col bg-slate-900/60 focus:outline-none ${
+          isPreviewFocused ? 'ring-2 ring-inset ring-indigo-500/70' : ''
+        }`}
+      >
         <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2">
           <div className="flex items-center gap-1.5">
             <Eye className="h-3.5 w-3.5 text-indigo-400" />
@@ -290,8 +439,23 @@ export function FilePreviewPanel({
 
   return (
     <div
+      ref={previewRootRef}
+      tabIndex={-1}
       data-keyboard-region="preview"
-      className="flex h-full flex-col bg-slate-950"
+      data-keytip="V"
+      data-keytip-action="focus"
+      data-keytip-pos="top-left"
+      data-keytip-label="Focus Preview Pane"
+      onFocus={() => setIsPreviewFocused(true)}
+      onBlur={(e) => {
+        if (!previewRootRef.current?.contains(e.relatedTarget as Node | null)) {
+          setIsPreviewFocused(false);
+        }
+      }}
+      onKeyDown={handlePreviewKeyDown}
+      className={`flex h-full flex-col bg-slate-950 focus:outline-none ${
+        isPreviewFocused ? 'ring-2 ring-inset ring-indigo-500/70' : ''
+      }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/80 px-3 py-2">
         <div className="min-w-0 flex-1">
@@ -323,15 +487,26 @@ export function FilePreviewPanel({
                   {headerBadge}
                 </span>
               )}
+              {isPreviewFocused && (
+                <span className="shrink-0 rounded border border-indigo-500/40 bg-indigo-500/15 px-1.5 py-0.2 font-mono text-[9px] text-indigo-200">
+                  Nav Mode
+                </span>
+              )}
             </div>
           )}
           <p className="truncate font-mono text-[10px] text-slate-400">
             {subtitle}
-            {resultKind === 'image'
-              ? ' · Scroll to zoom, drag to pan'
-              : supportsZoomControls
-                ? ' · Ctrl+Scroll to zoom'
-                : ''}
+            {isPreviewFocused
+              ? resultKind === 'excel'
+                ? ' · Arrows scroll · [ ] sheets · Esc exit'
+                : resultKind === 'pdf'
+                  ? ' · Arrows scroll/pages · Esc exit'
+                  : ' · Arrows scroll · Esc exit'
+              : resultKind === 'image'
+                ? ' · Scroll to zoom, drag to pan · Alt+V nav'
+                : supportsZoomControls
+                  ? ' · Ctrl+Scroll zoom · Alt+V nav'
+                  : ' · Alt+V nav'}
           </p>
         </div>
 
@@ -348,7 +523,7 @@ export function FilePreviewPanel({
                     ? 'bg-indigo-600 text-white'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
-                title="Focused top view (zoomed in, lightweight excerpt)"
+                title="Focused top view (header preview)"
               >
                 Focused
               </button>
@@ -485,8 +660,15 @@ export function FilePreviewPanel({
 
       <div
         ref={scrollRef}
+        onPointerDown={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('button, input, textarea, select, a')) return;
+          if (!previewRootRef.current?.contains(document.activeElement)) {
+            previewRootRef.current?.focus({ preventScroll: true });
+          }
+        }}
         onMouseDown={(e) => {
-          if (resultKind !== 'image' || zoom <= 1) return;
+          if (resultKind !== 'image' || (zoom <= 1 && detailMode !== 'focused')) return;
           const scroller = scrollRef.current;
           if (!scroller) return;
           panStateRef.current = {
@@ -545,14 +727,24 @@ export function FilePreviewPanel({
             }`}
           />
         ) : preview?.kind === 'pdf' ? (
-          <iframe
-            key={preview.previewUrl ?? preview.dataUrl}
-            src={`${preview.previewUrl ?? preview.dataUrl}${
-              detailMode === 'focused' ? '#page=1&zoom=135' : '#view=FitH'
-            }`}
-            title={title}
-            className="h-full w-full rounded border border-slate-800 bg-white"
-          />
+          <Suspense
+            fallback={
+              <div className="flex h-full w-full items-center justify-center text-xs text-slate-400">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin text-indigo-400" />
+                Loading PDF viewer...
+              </div>
+            }
+          >
+            <PdfPreviewCanvas
+              key={preview.previewUrl ?? preview.dataUrl ?? ''}
+              sourceUrl={preview.previewUrl ?? preview.dataUrl ?? ''}
+              title={title}
+              detailMode={detailMode}
+              zoom={zoom}
+              onChangeDetailMode={onChangeDetailMode}
+              keyHandlerRef={pdfKeyHandlerRef}
+            />
+          </Suspense>
         ) : preview?.kind === 'text' ? (
           <div
             ref={contentScrollRef}

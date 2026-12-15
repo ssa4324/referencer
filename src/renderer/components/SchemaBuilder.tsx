@@ -13,6 +13,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { findNodePath } from '../../core/hierarchy';
+import { stripNodeIndexPrefixFromOrig } from '../../core/routing';
 import {
   getLevelFieldBlocks,
   renderFileNameFromSchema,
@@ -24,6 +26,10 @@ import {
 } from '../../core/schema';
 import type {
   ClassNode,
+  OrigFormatMode,
+  OrigPeriodStyle,
+  OrigSeparatorMode,
+  PeriodFormatStyle,
   SchemaBlock,
   SchemaFolderLevel,
   SchemaTemplate,
@@ -44,6 +50,7 @@ interface SchemaBuilderProps {
   selectedNodeId: string | null;
   activeSchemaId: string;
   builderMode: SchemaBuilderMode;
+  sampleOrigName?: string;
   onChangeBuilderMode: (mode: SchemaBuilderMode) => void;
   onSelectNode: (nodeId: string) => void;
   onSelectSchema: (schemaId: string) => void;
@@ -85,7 +92,12 @@ function createEmptySchema(index: number): SchemaTemplate {
     fileBlocks: [
       { id: crypto.randomUUID(), kind: 'number', padding: 1 },
       { id: crypto.randomUUID(), kind: 'text', value: ' - ' },
-      { id: crypto.randomUUID(), kind: 'orig' },
+      {
+        id: crypto.randomUUID(),
+        kind: 'orig',
+        format: 'smart',
+        separator: 'preserve',
+      },
     ],
     fileSampleValues: {},
   };
@@ -110,11 +122,19 @@ function reorderBlocks(
   return copy;
 }
 
+const PERIOD_STYLE_OPTIONS: Array<{ value: PeriodFormatStyle; label: string }> = [
+  { value: 'dash', label: 'Apr-26 · FY25-26' },
+  { value: 'apostrophe', label: "Apr'26 · FY25-26" },
+  { value: 'spaced-fy', label: 'Apr-26 · FY 25-26' },
+  { value: 'compact', label: 'Apr26 · FY25-26' },
+];
+
 export function SchemaBuilder({
   workspace,
   selectedNodeId,
   activeSchemaId,
   builderMode,
+  sampleOrigName,
   onChangeBuilderMode,
   onSelectNode,
   onSelectSchema,
@@ -155,10 +175,17 @@ export function SchemaBuilder({
   };
 
   const handleDuplicateSchema = () => {
+    const rawClone = structuredClone(activeSchema);
     const clone: SchemaTemplate = {
-      ...structuredClone(activeSchema),
+      ...rawClone,
       id: crypto.randomUUID(),
       name: `${activeSchema.name} (Copy)`,
+      folderLevels: rawClone.folderLevels.map((lvl) => ({
+        ...lvl,
+        id: crypto.randomUUID(),
+        blocks: cloneBlocksWithNewIds(lvl.blocks),
+      })),
+      fileBlocks: cloneBlocksWithNewIds(rawClone.fileBlocks),
     };
     onSaveSchemas([...schemas, clone]);
     onSelectSchema(clone.id);
@@ -372,6 +399,9 @@ export function SchemaBuilder({
             } else if (block.kind === 'orig') {
               pillStyle = 'border-sky-500/40 bg-sky-500/15 text-sky-200';
               pillLabel = 'Original File Name';
+            } else if (block.kind === 'period') {
+              pillStyle = 'border-teal-500/40 bg-teal-500/15 text-teal-200';
+              pillLabel = 'Period';
             } else if (block.kind === 'date') {
               pillStyle = 'border-purple-500/40 bg-purple-500/15 text-purple-200';
               pillLabel = 'File Date';
@@ -509,6 +539,111 @@ export function SchemaBuilder({
                   </select>
                 )}
 
+                {block.kind === 'orig' && (
+                  <>
+                    <select
+                      value={block.format ?? 'raw'}
+                      onChange={(e) => {
+                        const nextFormat = e.target.value as OrigFormatMode;
+                        onChangeBlocks(
+                          blocks.map((b) =>
+                            b.id === block.id && b.kind === 'orig'
+                              ? {
+                                  ...b,
+                                  format: nextFormat,
+                                  separator: b.separator ?? 'preserve',
+                                }
+                              : b
+                          )
+                        );
+                      }}
+                      className="ml-0.5 rounded bg-black/30 px-1 py-0.5 text-[10px] text-sky-100 focus:outline-none"
+                      title="Auto-format original filename"
+                    >
+                      <option value="raw">Exact</option>
+                      <option value="smart">Smart Clean</option>
+                      <option value="title">Title Case</option>
+                      <option value="sentence">Sentence</option>
+                      <option value="lower">lowercase</option>
+                      <option value="upper">UPPERCASE</option>
+                    </select>
+
+                    {((block.format ?? 'raw') !== 'raw' ||
+                      (block.separator ?? 'preserve') !== 'preserve') && (
+                      <select
+                        value={block.separator ?? 'preserve'}
+                        onChange={(e) => {
+                          const nextSep = e.target.value as OrigSeparatorMode;
+                          onChangeBlocks(
+                            blocks.map((b) =>
+                              b.id === block.id && b.kind === 'orig'
+                                ? { ...b, separator: nextSep }
+                                : b
+                            )
+                          );
+                        }}
+                        className="rounded bg-black/30 px-1 py-0.5 text-[10px] text-sky-100 focus:outline-none"
+                        title="Original filename word separator"
+                      >
+                        <option value="preserve">Keep Sep</option>
+                        <option value="space">Space</option>
+                        <option value="dash">Dash (-)</option>
+                        <option value="underscore">Under (_)</option>
+                      </select>
+                    )}
+
+                    {(block.format ?? 'raw') !== 'raw' &&
+                      !blocks.some((b) => b.kind === 'period') && (
+                        <select
+                          value={block.periodStyle ?? 'preserve'}
+                          onChange={(e) => {
+                            const nextStyle = e.target.value as OrigPeriodStyle;
+                            onChangeBlocks(
+                              blocks.map((b) =>
+                                b.id === block.id && b.kind === 'orig'
+                                  ? { ...b, periodStyle: nextStyle }
+                                  : b
+                              )
+                            );
+                          }}
+                          className="rounded bg-black/30 px-1 py-0.5 text-[10px] text-teal-200 focus:outline-none"
+                          title="Style for inline FY / Month period tokens kept inside Original File Name"
+                        >
+                          <option value="preserve">Keep Period</option>
+                          {PERIOD_STYLE_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                  </>
+                )}
+
+                {block.kind === 'period' && (
+                  <select
+                    value={block.style ?? 'dash'}
+                    onChange={(e) => {
+                      const nextStyle = e.target.value as PeriodFormatStyle;
+                      onChangeBlocks(
+                        blocks.map((b) =>
+                          b.id === block.id && b.kind === 'period'
+                            ? { ...b, style: nextStyle }
+                            : b
+                        )
+                      );
+                    }}
+                    className="ml-0.5 rounded bg-black/30 px-1 py-0.5 text-[10px] text-teal-100 focus:outline-none"
+                    title="Format style for extracted period (FY, Month-Year, Quarter)"
+                  >
+                    {PERIOD_STYLE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
                 <button
                   type="button"
                   onClick={() =>
@@ -575,15 +710,36 @@ export function SchemaBuilder({
                 </button>
 
                 {isFileLevel && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      appendAndClose({ id: crypto.randomUUID(), kind: 'orig' })
-                    }
-                    className="rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25"
-                  >
-                    Original File Name
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        appendAndClose({
+                          id: crypto.randomUUID(),
+                          kind: 'orig',
+                          format: 'smart',
+                          separator: 'preserve',
+                        })
+                      }
+                      className="rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25"
+                    >
+                      Original File Name
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        appendAndClose({
+                          id: crypto.randomUUID(),
+                          kind: 'period',
+                          style: 'dash',
+                        })
+                      }
+                      title="Extract FY 25-26, Apr-26, Apr'26, or Q1-Q4 from the original filename into its own block"
+                      className="rounded-md border border-teal-500/40 bg-teal-500/15 px-2.5 py-1 text-[11px] font-medium text-teal-200 hover:bg-teal-500/25"
+                    >
+                      Period
+                    </button>
+                  </>
                 )}
 
                 {ancestorOptions.map((opt, i) => (
@@ -747,13 +903,17 @@ export function SchemaBuilder({
       depth,
       codeSeparator
     );
+    const effectiveSampleOrig = sampleOrigName?.trim() || 'naMti-reTurn';
     const sampleFileName = renderFileNameFromSchema(
       fileInfo.schema ?? undefined,
       currentPath,
       1,
       {
-        originalName: 'example',
-        ext: '.pdf',
+        originalName: stripNodeIndexPrefixFromOrig(
+          effectiveSampleOrig,
+          currentPath.map((n) => n.index)
+        ),
+        ext: '.txt',
         mtimeMs: previewNowMs,
         fieldValues: fileInfo.schema?.fileSampleValues,
       },
@@ -936,8 +1096,15 @@ export function SchemaBuilder({
                   blocks: folderInfo.blocks,
                   onChangeBlocks: (nextBlocks) => {
                     onSelectNode(node.id);
+                    const hasCustom =
+                      Boolean(node.customFolderBlocks && node.customFolderBlocks.length > 0);
                     onUpdateNodeSchema(node.id, {
-                      customFolderBlocks: nextBlocks.length > 0 ? nextBlocks : null,
+                      customFolderBlocks:
+                        nextBlocks.length > 0
+                          ? hasCustom
+                            ? nextBlocks
+                            : cloneBlocksWithNewIds(nextBlocks)
+                          : null,
                     });
                   },
                   isFileLevel: false,
@@ -1002,8 +1169,15 @@ export function SchemaBuilder({
                   blocks: fileInfo.blocks,
                   onChangeBlocks: (nextBlocks) => {
                     onSelectNode(node.id);
+                    const hasCustom =
+                      Boolean(node.customFileBlocks && node.customFileBlocks.length > 0);
                     onUpdateNodeSchema(node.id, {
-                      customFileBlocks: nextBlocks.length > 0 ? nextBlocks : null,
+                      customFileBlocks:
+                        nextBlocks.length > 0
+                          ? hasCustom
+                            ? nextBlocks
+                            : cloneBlocksWithNewIds(nextBlocks)
+                          : null,
                     });
                   },
                   isFileLevel: true,
@@ -1402,6 +1576,8 @@ interface SchemaPreviewPaneProps {
   selectedNodeId: string | null;
   activeSchemaId: string;
   builderMode: SchemaBuilderMode;
+  sampleOrigName?: string;
+  onChangeSampleOrigName?: (next: string) => void;
   onSelectNode: (nodeId: string) => void;
   onSaveSchemas: (schemas: SchemaTemplate[]) => void;
 }
@@ -1411,21 +1587,39 @@ export function SchemaPreviewPane({
   selectedNodeId,
   activeSchemaId,
   builderMode,
+  sampleOrigName: controlledSampleOrig,
+  onChangeSampleOrigName,
   onSelectNode,
   onSaveSchemas,
 }: SchemaPreviewPaneProps) {
   const [previewNowMs] = useState(() => Date.now());
+  const [localSampleOrigName, setLocalSampleOrigName] = useState('naMti-reTurn');
+  const sampleOrigName = controlledSampleOrig ?? localSampleOrigName;
+  const setSampleOrigName = onChangeSampleOrigName ?? setLocalSampleOrigName;
   const { schemas, codeSeparator, tree } = workspace;
   const activeSchema = schemas.find((s) => s.id === activeSchemaId) ?? schemas[0];
   if (!activeSchema) return null;
 
+  const effectiveSampleOrig = sampleOrigName.trim() || 'example_file';
   const showPresetPreview = builderMode !== 'classes' || tree.length === 0;
   const presetPreview = showPresetPreview
-    ? renderSchemaPreviewTree(activeSchema, codeSeparator)
+    ? renderSchemaPreviewTree(activeSchema, codeSeparator, effectiveSampleOrig)
     : null;
 
-  const updateActiveSchema = (updater: (prev: SchemaTemplate) => SchemaTemplate) => {
-    onSaveSchemas(schemas.map((s) => (s.id === activeSchema.id ? updater(s) : s)));
+  const selectedPath =
+    builderMode === 'classes' && selectedNodeId
+      ? findNodePath(tree, selectedNodeId)
+      : null;
+  const selectedFileInfo = selectedPath
+    ? resolveEffectiveFileBlocks(workspace, selectedPath)
+    : null;
+  const testTargetSchema =
+    (builderMode === 'classes' ? selectedFileInfo?.schema : undefined) ?? activeSchema;
+
+  const updateTestTargetSchema = (updater: (prev: SchemaTemplate) => SchemaTemplate) => {
+    onSaveSchemas(
+      schemas.map((s) => (s.id === testTargetSchema.id ? updater(s) : s))
+    );
   };
 
   const renderWorkspacePreviewNode = (
@@ -1447,8 +1641,11 @@ export function SchemaPreviewPane({
       currentPath,
       1,
       {
-        originalName: 'example',
-        ext: '.pdf',
+        originalName: stripNodeIndexPrefixFromOrig(
+          effectiveSampleOrig,
+          currentPath.map((n) => n.index)
+        ),
+        ext: '.txt',
         mtimeMs: previewNowMs,
         fieldValues: fileInfo.schema?.fileSampleValues,
       },
@@ -1535,60 +1732,110 @@ export function SchemaPreviewPane({
           <div className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
             Test With Sample Values
           </div>
-          {activeSchema.folderLevels.map((lvl, i) => {
-            const fields = getLevelFieldBlocks(lvl.blocks);
-            if (fields.length === 0) return null;
-            return (
-              <div
-                key={lvl.id}
-                className="space-y-1.5 rounded-lg border border-slate-800/70 bg-slate-950/40 p-2.5"
-              >
-                <div className="text-[10px] font-medium text-slate-400">
-                  Level {i + 1} ({lvl.levelName})
-                </div>
-                {fields.map((f) => (
-                  <div key={f.id}>
-                    <label className="block text-[10px] text-slate-500">{f.label}</label>
-                    <input
-                      type="text"
-                      value={lvl.sampleValues[f.key] ?? ''}
-                      onChange={(e) =>
-                        updateActiveSchema((s) => ({
-                          ...s,
-                          folderLevels: s.folderLevels.map((l) =>
-                            l.id === lvl.id
-                              ? {
-                                  ...l,
-                                  sampleValues: {
-                                    ...l.sampleValues,
-                                    [f.key]: e.target.value,
-                                  },
-                                }
-                              : l
-                          ),
-                        }))
-                      }
-                      className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
-                    />
-                  </div>
-                ))}
-              </div>
-            );
-          })}
 
-          {getLevelFieldBlocks(activeSchema.fileBlocks).length > 0 && (
+          <div className="space-y-1.5 rounded-lg border border-slate-800/70 bg-slate-950/40 p-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-[10px] font-medium text-slate-400">
+                Sample Original File Name
+              </label>
+              <button
+                type="button"
+                onClick={() => setSampleOrigName('naMti-reTurn')}
+                className="text-[10px] text-sky-300 hover:underline"
+              >
+                Reset sample
+              </button>
+            </div>
+            <input
+              type="text"
+              value={sampleOrigName}
+              onChange={(e) => setSampleOrigName(e.target.value)}
+              placeholder="e.g. GSTR1-Return-Apr'26"
+              className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+            />
+            <div className="flex flex-wrap gap-1 pt-0.5">
+              {['naMti-reTurn', 'naMti-reTurn-fy 25-26', "GSTR1-Return-Apr'26"].map(
+                (preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setSampleOrigName(preset)}
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition ${
+                      sampleOrigName === preset
+                        ? 'border-sky-500/50 bg-sky-500/15 text-sky-200'
+                        : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                )
+              )}
+            </div>
+          </div>
+
+          {showPresetPreview &&
+            testTargetSchema.folderLevels.map((lvl, i) => {
+              const fields = getLevelFieldBlocks(lvl.blocks);
+              if (fields.length === 0) return null;
+              return (
+                <div
+                  key={lvl.id}
+                  className="space-y-1.5 rounded-lg border border-slate-800/70 bg-slate-950/40 p-2.5"
+                >
+                  <div className="text-[10px] font-medium text-slate-400">
+                    Level {i + 1} ({lvl.levelName})
+                  </div>
+                  {fields.map((f) => (
+                    <div key={f.id}>
+                      <label className="block text-[10px] text-slate-500">{f.label}</label>
+                      <input
+                        type="text"
+                        value={lvl.sampleValues[f.key] ?? ''}
+                        onChange={(e) =>
+                          updateTestTargetSchema((s) => ({
+                            ...s,
+                            folderLevels: s.folderLevels.map((l) =>
+                              l.id === lvl.id
+                                ? {
+                                    ...l,
+                                    sampleValues: {
+                                      ...l.sampleValues,
+                                      [f.key]: e.target.value,
+                                    },
+                                  }
+                                : l
+                            ),
+                          }))
+                        }
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                      />
+                    </div>
+                  ))}
+                </div>
+              );
+            })}
+
+          {getLevelFieldBlocks(
+            builderMode === 'classes' && selectedFileInfo
+              ? selectedFileInfo.blocks
+              : testTargetSchema.fileBlocks
+          ).length > 0 && (
             <div className="space-y-1.5 rounded-lg border border-slate-800/70 bg-slate-950/40 p-2.5">
               <div className="text-[10px] font-medium text-slate-400">
                 File Level Fields
               </div>
-              {getLevelFieldBlocks(activeSchema.fileBlocks).map((f) => (
+              {getLevelFieldBlocks(
+                builderMode === 'classes' && selectedFileInfo
+                  ? selectedFileInfo.blocks
+                  : testTargetSchema.fileBlocks
+              ).map((f) => (
                 <div key={f.id}>
                   <label className="block text-[10px] text-slate-500">{f.label}</label>
                   <input
                     type="text"
-                    value={activeSchema.fileSampleValues?.[f.key] ?? ''}
+                    value={testTargetSchema.fileSampleValues?.[f.key] ?? ''}
                     onChange={(e) =>
-                      updateActiveSchema((s) => ({
+                      updateTestTargetSchema((s) => ({
                         ...s,
                         fileSampleValues: {
                           ...s.fileSampleValues,

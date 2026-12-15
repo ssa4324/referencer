@@ -214,6 +214,9 @@ function checkAndExtractZipNative(
 }
 
 function buildStoreZipBuffer(files: Array<{ name: string; data: Buffer }>): Buffer {
+  if (files.length > 0xffff) {
+    throw new Error('ZIP entry count exceeds 16-bit central directory limit.');
+  }
   const localParts: Buffer[] = [];
   const cdParts: Buffer[] = [];
   let offset = 0;
@@ -938,7 +941,13 @@ export async function previewWordBuffer(
           }
           filesToPack.push({ name: k, data: v });
         }
-        inputBuffer = buildStoreZipBuffer(filesToPack);
+        try {
+          inputBuffer = buildStoreZipBuffer(filesToPack);
+        } catch {
+          didPreTrim = false;
+          skippedImages = false;
+          inputBuffer = buffer;
+        }
       }
     }
 
@@ -971,7 +980,17 @@ export async function previewWordBuffer(
           }
         : undefined;
 
-    const result = await mammoth.convertToHtml({ buffer: inputBuffer }, mammothOpts);
+    let result: Awaited<ReturnType<typeof mammoth.convertToHtml>>;
+    try {
+      result = await mammoth.convertToHtml({ buffer: inputBuffer }, mammothOpts);
+    } catch (trimmedErr) {
+      if (!didPreTrim) throw trimmedErr;
+      didPreTrim = false;
+      skippedImages = false;
+      focusedImgCount = 0;
+      focusedImgBytes = 0;
+      result = await mammoth.convertToHtml({ buffer }, mammothOpts);
+    }
     const warnings = result.messages.map((m) => m.message);
     if (detailMode === 'focused') {
       const sliced = truncateWordHtmlFocused(result.value);

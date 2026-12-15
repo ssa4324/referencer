@@ -19,6 +19,9 @@ export interface ReferencerApi {
   pickWorkspaceDirectory: () => Promise<string | null>;
   openWorkspace: (rootPath: string) => Promise<WorkspaceConfig>;
   saveWorkspace: (workspace: WorkspaceConfig) => Promise<void>;
+  createBaseFolder: (rootPath: string, baseFolderName: string) => Promise<WorkspaceConfig>;
+  switchBaseFolder: (rootPath: string, baseId: string) => Promise<WorkspaceConfig>;
+  deleteBaseFolder: (rootPath: string, baseId: string) => Promise<WorkspaceConfig>;
   getRecentWorkspaces: () => Promise<RecentWorkspace[]>;
   pickFiles: () => Promise<
     Array<{
@@ -57,13 +60,20 @@ export interface ReferencerApi {
     }>
   >;
   pickAndScanImportFolder: () => Promise<ScannedImportTree | null>;
-  scanImportFolderFromDrop: (files: FileList | File[]) => Promise<ScannedImportTree | null>;
-  listHistory: (rootPath: string) => Promise<TransactionBatch[]>;
-  undoBatch: (rootPath: string, batchId: string) => Promise<TransactionBatch[]>;
+  listHistory: (rootPath: string, baseId?: string) => Promise<TransactionBatch[]>;
+  undoBatch: (
+    rootPath: string,
+    batchId: string,
+    baseId?: string
+  ) => Promise<TransactionBatch[]>;
   openBaseFolder: (workspace: WorkspaceConfig) => Promise<void>;
   openFolderInExplorer: (folderPath: string) => Promise<void>;
-  loadDraftState: (rootPath: string) => Promise<VirtualDraftState>;
-  saveDraftState: (rootPath: string, draft: VirtualDraftState) => Promise<void>;
+  loadDraftState: (rootPath: string, baseId?: string) => Promise<VirtualDraftState>;
+  saveDraftState: (
+    rootPath: string,
+    draft: VirtualDraftState,
+    baseId?: string
+  ) => Promise<void>;
   listFinalizedDir: (
     workspace: WorkspaceConfig,
     relDir: string
@@ -87,6 +97,13 @@ export interface ReferencerApi {
     sourcePath?: string
   ) => Promise<void>;
   readExplorerPreview: (
+    workspace: WorkspaceConfig,
+    relPath: string,
+    origin: 'draft' | 'finalized',
+    sourcePath?: string,
+    detailMode?: PreviewDetailMode
+  ) => Promise<ExplorerPreviewResult>;
+  warmExplorerPreview: (
     workspace: WorkspaceConfig,
     relPath: string,
     origin: 'draft' | 'finalized',
@@ -118,22 +135,78 @@ export interface ReferencerApi {
   checkForUpdates: () => Promise<{ started: boolean; packaged: boolean }>;
 }
 
+const TRUSTED_DROP_TTL_MS = 15_000;
+const MAX_TRUSTED_DROP_ENTRIES = 2048;
+const recentTrustedDropPaths = new Map<string, number>();
+
+function pruneTrustedDrops(now: number): void {
+  for (const [p, ts] of recentTrustedDropPaths.entries()) {
+    if (now - ts > TRUSTED_DROP_TTL_MS) {
+      recentTrustedDropPaths.delete(p);
+    }
+  }
+  while (recentTrustedDropPaths.size > MAX_TRUSTED_DROP_ENTRIES) {
+    const oldest = recentTrustedDropPaths.keys().next().value;
+    if (oldest === undefined) break;
+    recentTrustedDropPaths.delete(oldest);
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener(
+    'drop',
+    (event: DragEvent) => {
+      if (!event.isTrusted) return;
+      const files = event.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      const now = Date.now();
+      pruneTrustedDrops(now);
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        if (!file) continue;
+        try {
+          const p = webUtils.getPathForFile(file);
+          if (p) {
+            recentTrustedDropPaths.set(p, now);
+          }
+        } catch {
+          // Ignore non-native File objects
+        }
+      }
+    },
+    true
+  );
+}
+
 const api: ReferencerApi = {
   pickWorkspaceDirectory: () => ipcRenderer.invoke('workspace:pickDirectory'),
   openWorkspace: (rootPath) => ipcRenderer.invoke('workspace:open', rootPath),
   saveWorkspace: (workspace) => ipcRenderer.invoke('workspace:save', workspace),
+  createBaseFolder: (rootPath, baseFolderName) =>
+    ipcRenderer.invoke('workspace:createBase', rootPath, baseFolderName),
+  switchBaseFolder: (rootPath, baseId) =>
+    ipcRenderer.invoke('workspace:switchBase', rootPath, baseId),
+  deleteBaseFolder: (rootPath, baseId) =>
+    ipcRenderer.invoke('workspace:deleteBase', rootPath, baseId),
   getRecentWorkspaces: () => ipcRenderer.invoke('workspace:recent'),
   pickFiles: () => ipcRenderer.invoke('fs:pickFiles'),
   pickFolders: () => ipcRenderer.invoke('fs:pickFolders'),
   statPaths: (paths) => ipcRenderer.invoke('fs:statPaths', paths),
   statDroppedFiles: (files) => {
+    const now = Date.now();
+    pruneTrustedDrops(now);
     const paths: string[] = [];
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       if (!file) continue;
       try {
         const p = webUtils.getPathForFile(file);
-        if (p) paths.push(p);
+        if (!p) continue;
+        const droppedAt = recentTrustedDropPaths.get(p);
+        if (droppedAt === undefined || now - droppedAt > TRUSTED_DROP_TTL_MS) {
+          continue;
+        }
+        paths.push(p);
       } catch {
         // Ignore non-native File objects
       }
@@ -142,24 +215,14 @@ const api: ReferencerApi = {
     return ipcRenderer.invoke('fs:statDroppedPaths', paths);
   },
   pickAndScanImportFolder: () => ipcRenderer.invoke('import:pickAndScanFolder'),
-  scanImportFolderFromDrop: (files) => {
-    const first = files && files.length > 0 ? files[0] : undefined;
-    if (!first) return Promise.resolve(null);
-    let folderPath = '';
-    try {
-      folderPath = webUtils.getPathForFile(first);
-    } catch {
-      // Ignore non-native File objects
-    }
-    if (!folderPath) return Promise.resolve(null);
-    return ipcRenderer.invoke('import:scanDroppedFolder', folderPath);
-  },
-  listHistory: (rootPath) => ipcRenderer.invoke('history:list', rootPath),
-  undoBatch: (rootPath, batchId) => ipcRenderer.invoke('history:undo', rootPath, batchId),
+  listHistory: (rootPath, baseId) => ipcRenderer.invoke('history:list', rootPath, baseId),
+  undoBatch: (rootPath, batchId, baseId) =>
+    ipcRenderer.invoke('history:undo', rootPath, batchId, baseId),
   openBaseFolder: (workspace) => ipcRenderer.invoke('fs:openBaseFolder', workspace),
   openFolderInExplorer: (folderPath) => ipcRenderer.invoke('fs:openInExplorer', folderPath),
-  loadDraftState: (rootPath) => ipcRenderer.invoke('draft:load', rootPath),
-  saveDraftState: (rootPath, draft) => ipcRenderer.invoke('draft:save', rootPath, draft),
+  loadDraftState: (rootPath, baseId) => ipcRenderer.invoke('draft:load', rootPath, baseId),
+  saveDraftState: (rootPath, draft, baseId) =>
+    ipcRenderer.invoke('draft:save', rootPath, draft, baseId),
   listFinalizedDir: (workspace, relDir) =>
     ipcRenderer.invoke('explorer:listFinalized', workspace, relDir),
   listFinalizedSubtree: (workspace, relDir) =>
@@ -169,6 +232,15 @@ const api: ReferencerApi = {
   readExplorerPreview: (workspace, relPath, origin, sourcePath, detailMode) =>
     ipcRenderer.invoke(
       'explorer:readPreview',
+      workspace,
+      relPath,
+      origin,
+      sourcePath,
+      detailMode
+    ),
+  warmExplorerPreview: (workspace, relPath, origin, sourcePath, detailMode) =>
+    ipcRenderer.invoke(
+      'explorer:warmPreview',
       workspace,
       relPath,
       origin,

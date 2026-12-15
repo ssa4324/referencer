@@ -81,6 +81,11 @@ export class WorkspaceAccessGuard {
     this.authorizedRoots.set(toFsKey(rootPath), path.resolve(rootPath));
   }
 
+  unauthorizeRoot(rootPath: string): void {
+    if (!rootPath || typeof rootPath !== 'string') return;
+    this.authorizedRoots.delete(toFsKey(rootPath));
+  }
+
   getAuthorizedRoots(): string[] {
     return [...this.authorizedRoots.values()];
   }

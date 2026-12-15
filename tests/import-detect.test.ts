@@ -4,6 +4,7 @@ import {
   applyImportMergePlan,
   buildImportMergePlan,
   detectImportProgress,
+  inspectBaseFolderClassCandidates,
   parseIndexedFolderName,
   type ScannedImportDir,
   type ScannedImportFile,
@@ -1103,5 +1104,164 @@ describe('importDetect engine', () => {
       '3. HR/3.1_hr.pdf',
     ]);
     expect(applied.nextDraft.syncedClassDirs['ws-1']).toBe('1. Finance');
+  });
+
+  it('supports Import Folder as Class on an unindexed folder with rootIndexOverride while preserving internal rules', () => {
+    const scanned: ScannedImportTree = {
+      root: mkDir(
+        'Acme Client',
+        '',
+        [mkFile('loose.pdf', 'L:\\Acme\\loose.pdf')],
+        [
+          mkDir('5.1 Banking', '5.1 Banking', [
+            mkFile('5.1 Banking/5.1.1_stmt.pdf', 'L:\\Acme\\s1.pdf'),
+            mkFile('5.1 Banking/unindexed.pdf', 'L:\\Acme\\u1.pdf'),
+          ]),
+          // Mismatched prefix & unindexed subfolder must remain rejected by existing rules
+          mkDir('1. WrongPrefix', '1. WrongPrefix', [
+            mkFile('1. WrongPrefix/1.1_bad.pdf', 'L:\\Acme\\bad.pdf'),
+          ]),
+          mkDir('Receipts', 'Receipts', [
+            mkFile('Receipts/r1.pdf', 'L:\\Acme\\r1.pdf'),
+          ]),
+        ]
+      ),
+      scanIssues: [],
+    };
+
+    // Without rootIndexOverride, single-branch stays empty until prompted
+    const awaitingIndex = detectImportProgress(scanned, {
+      modeOverride: 'single-branch',
+    });
+    expect(awaitingIndex.mode).toBe('single-branch');
+    expect(awaitingIndex.rootNodes).toEqual([]);
+
+    // With user-assigned index 5, Acme Client becomes class 5 and internal rules remain unchanged
+    const detected = detectImportProgress(scanned, {
+      modeOverride: 'single-branch',
+      rootIndexOverride: 5,
+    });
+    expect(detected.mode).toBe('single-branch');
+    expect(detected.rootNodes.map((n) => `${n.index}:${n.name}`)).toEqual(['5:Acme Client']);
+    expect(detected.rootNodes[0].children.map((c) => `${c.code}:${c.name}`)).toEqual([
+      '5.1:Banking',
+    ]);
+    expect(detected.untrustedSubtrees.map((u) => u.name).sort()).toEqual([
+      '1. WrongPrefix',
+      'Receipts',
+    ]);
+    expect(detected.referencedFiles.map((f) => f.name)).toEqual(['5.1.1_stmt.pdf']);
+    expect(detected.deckFiles.map((f) => f.name).sort()).toEqual([
+      '1.1_bad.pdf',
+      'loose.pdf',
+      'r1.pdf',
+      'unindexed.pdf',
+    ]);
+
+    const ws = createDefaultWorkspace('L:\\Vault');
+    ws.baseFolderName = 'Vault';
+    const plan = buildImportMergePlan(detected, ws, createEmptyVirtualDraft());
+    const applied = applyImportMergePlan(plan, {}, ws, createEmptyVirtualDraft());
+    expect(applied.nextWorkspace.tree.map((n) => `${n.index}:${n.name}`)).toEqual([
+      '5:Acme Client',
+    ]);
+    expect(applied.nextDraft.files.map((f) => f.relPath)).toEqual([
+      '5. Acme Client/5.1 Banking/5.1.1_stmt.pdf',
+    ]);
+  });
+
+  it('inspects Base Folder class candidates and supports folderIndexOverrides while preserving internal & wrapper rules', () => {
+    const scanned: ScannedImportTree = {
+      root: mkDir(
+        'LegacyVault',
+        '',
+        [mkFile('readme.txt', 'L:\\Legacy\\readme.txt')],
+        [
+          mkDir('1. Finance', '1. Finance', [
+            mkFile('1. Finance/1.1_ledger.pdf', 'L:\\Legacy\\ledger.pdf'),
+          ]),
+          mkDir('Invoices', 'Invoices', [], [
+            mkDir('2.1 Q1', 'Invoices/2.1 Q1', [
+              mkFile('Invoices/2.1 Q1/2.1.1_q1.pdf', 'L:\\Legacy\\q1.pdf'),
+            ]),
+            mkDir('Misc', 'Invoices/Misc', [
+              mkFile('Invoices/Misc/note.txt', 'L:\\Legacy\\note.txt'),
+            ]),
+          ]),
+          mkDir('2026 Taxes', '2026 Taxes', [
+            mkFile('2026 Taxes/return.pdf', 'L:\\Legacy\\return.pdf'),
+          ]),
+          mkDir('Client Wrapper', 'Client Wrapper', [], [
+            mkDir('4. Legal', 'Client Wrapper/4. Legal', [
+              mkFile('Client Wrapper/4. Legal/4.1_nda.pdf', 'L:\\Legacy\\nda.pdf'),
+            ]),
+          ]),
+        ]
+      ),
+      scanIssues: [],
+    };
+
+    const candidates = inspectBaseFolderClassCandidates(scanned);
+    expect(
+      candidates.map((c) => ({
+        name: c.name,
+        alreadyIndexed: c.alreadyIndexed,
+        parsedIndex: c.parsedIndex,
+        containsIndexedBranches: c.containsIndexedBranches,
+      }))
+    ).toEqual([
+      {
+        name: '1. Finance',
+        alreadyIndexed: true,
+        parsedIndex: 1,
+        containsIndexedBranches: false,
+      },
+      {
+        name: 'Invoices',
+        alreadyIndexed: false,
+        parsedIndex: null,
+        containsIndexedBranches: false,
+      },
+      {
+        name: '2026 Taxes',
+        alreadyIndexed: false,
+        parsedIndex: null,
+        containsIndexedBranches: false,
+      },
+      {
+        name: 'Client Wrapper',
+        alreadyIndexed: false,
+        parsedIndex: null,
+        containsIndexedBranches: true,
+      },
+    ]);
+
+    const detected = detectImportProgress(scanned, {
+      modeOverride: 'org-root',
+      folderIndexOverrides: {
+        invoices: 2,
+        '2026 taxes': 3,
+      },
+    });
+    expect(detected.mode).toBe('org-root');
+    expect(detected.rootNodes.map((n) => `${n.index}:${n.name}`)).toEqual([
+      '1:Finance',
+      '2:Invoices',
+      '3:2026 Taxes',
+      '4:Legal',
+    ]);
+    const invoicesNode = detected.rootNodes.find((n) => n.name === 'Invoices')!;
+    expect(invoicesNode.children.map((c) => `${c.code}:${c.name}`)).toEqual(['2.1:Q1']);
+    expect(detected.untrustedSubtrees.map((u) => u.name)).toEqual(['Misc']);
+    expect(detected.referencedFiles.map((f) => f.name).sort()).toEqual([
+      '1.1_ledger.pdf',
+      '2.1.1_q1.pdf',
+      '4.1_nda.pdf',
+    ]);
+    expect(detected.deckFiles.map((f) => f.name).sort()).toEqual([
+      'note.txt',
+      'readme.txt',
+      'return.pdf',
+    ]);
   });
 });

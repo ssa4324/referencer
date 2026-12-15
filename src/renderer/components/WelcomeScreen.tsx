@@ -328,7 +328,10 @@ export function BaseFolderSetup({
   onBack,
   onCreate,
 }: BaseFolderSetupProps) {
-  const previewName = sanitizeWindowsName(baseFolderDraft, 'Organized_Vault');
+  let previewName = sanitizeWindowsName(baseFolderDraft, 'Organized_Vault');
+  if (previewName.toLowerCase() === '.referencer') {
+    previewName = '.referencer_Vault';
+  }
 
   return (
     <div className="relative flex h-full items-center justify-center overflow-hidden bg-slate-950 p-6">

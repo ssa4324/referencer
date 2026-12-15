@@ -1,5 +1,23 @@
 export type OperationMode = 'move' | 'copy';
 
+export type OrigFormatMode =
+  | 'raw'
+  | 'smart'
+  | 'title'
+  | 'sentence'
+  | 'lower'
+  | 'upper';
+
+export type OrigSeparatorMode = 'preserve' | 'space' | 'dash' | 'underscore';
+
+export type PeriodFormatStyle =
+  | 'dash'
+  | 'apostrophe'
+  | 'spaced-fy'
+  | 'compact';
+
+export type OrigPeriodStyle = 'preserve' | PeriodFormatStyle;
+
 export type SchemaBlock =
   | { id: string; kind: 'number'; padding?: number }
   | { id: string; kind: 'text'; value: string }
@@ -12,7 +30,14 @@ export type SchemaBlock =
       label: string;
     }
   | { id: string; kind: 'seq'; padding: number }
-  | { id: string; kind: 'orig' }
+  | {
+      id: string;
+      kind: 'orig';
+      format?: OrigFormatMode;
+      separator?: OrigSeparatorMode;
+      periodStyle?: OrigPeriodStyle;
+    }
+  | { id: string; kind: 'period'; style?: PeriodFormatStyle }
   | { id: string; kind: 'date' };
 
 export interface SchemaFolderLevel {
@@ -87,10 +112,17 @@ export interface SmartNameConfig {
   separator?: string;
 }
 
+export interface BaseFolderProfileSummary {
+  id: string;
+  baseFolderName?: string;
+}
+
 export interface WorkspaceConfig {
   version: 1;
   rootPath: string;
   baseFolderName?: string;
+  activeBaseId?: string;
+  baseProfiles?: BaseFolderProfileSummary[];
   defaultFolderPattern: string;
   defaultFilePattern: string;
   codeSeparator: string;

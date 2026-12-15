@@ -22,6 +22,16 @@ jobs:
           node-version: '24'
           cache: 'npm'
 
+      - name: Verify release tag matches package.json version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $ref = "${{ github.ref_name }}"
+          if ($ref -ne "v$ver") {
+            Write-Error "Release tag '$ref' does not match package.json version 'v$ver'."
+            exit 1
+          }
+
       - name: Install dependencies
         run: npm ci
 

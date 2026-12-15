@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -6,6 +6,7 @@ import {
   Folder,
   FolderInput,
   FolderPlus,
+  Layers,
   Pencil,
   Plus,
   Search,
@@ -71,6 +72,9 @@ interface ClassTreeProps {
   onDropStagedIdsOnNode: (nodeId: string, stagedIds: string[]) => void;
   onOpenSchemaBuilder: (schemaId?: string | null, focusNodeId?: string) => void;
   onImportProgress?: () => void;
+  onImportFolderAsClass?: () => void;
+  onImportAsBaseFolder?: () => void;
+  isBusy?: boolean;
 }
 
 export function ClassTree({
@@ -86,8 +90,39 @@ export function ClassTree({
   onDropStagedIdsOnNode,
   onOpenSchemaBuilder,
   onImportProgress,
+  onImportFolderAsClass,
+  onImportAsBaseFolder,
+  isBusy = false,
 }: ClassTreeProps) {
   const { tree, schemas, defaultSchemaId, codeSeparator } = workspace;
+
+  const [isImportMenuOpen, setIsImportMenuOpen] = useState(false);
+  const importMenuRef = useRef<HTMLDivElement | null>(null);
+  const hasMultipleImportActions = Boolean(
+    onImportFolderAsClass || onImportAsBaseFolder
+  );
+
+  useEffect(() => {
+    if (!isImportMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (importMenuRef.current && !importMenuRef.current.contains(e.target as Node)) {
+        setIsImportMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setIsImportMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [isImportMenuOpen]);
 
   const [treeSearch, setTreeSearch] = useState('');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -792,18 +827,96 @@ export function ClassTree({
           <p className="text-[11px] text-slate-500">Drop files or queued items here</p>
         </div>
         <div className="flex items-center gap-1.5">
-          {onImportProgress && (
-            <button
-              type="button"
-              onClick={onImportProgress}
-              data-keytip="I"
-              data-keytip-label="Import Progress"
-              title="Import existing folder progress..."
-              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800"
-            >
-              <FolderInput className="h-3.5 w-3.5 text-indigo-400" />
-              Import...
-            </button>
+          {(onImportProgress || onImportFolderAsClass || onImportAsBaseFolder) && (
+            <div ref={importMenuRef} className="relative">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => {
+                  if (isBusy) return;
+                  if (hasMultipleImportActions) {
+                    setIsImportMenuOpen((v) => !v);
+                  } else {
+                    onImportProgress?.();
+                  }
+                }}
+                data-keytip="I"
+                data-keytip-label="Import / Merge"
+                title="Import folder as class, new base folder, or merge into current base folder..."
+                className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <FolderInput className="h-3.5 w-3.5 text-indigo-400" />
+                <span>Import</span>
+                {hasMultipleImportActions && (
+                  <ChevronDown className="h-3 w-3 text-slate-400" />
+                )}
+              </button>
+
+              {isImportMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute top-full right-0 z-40 mt-1 w-60 rounded-lg border border-slate-700 bg-slate-900 py-1 text-xs text-slate-200 shadow-2xl"
+                >
+                  {onImportFolderAsClass && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setIsImportMenuOpen(false);
+                        onImportFolderAsClass();
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-indigo-600/25 hover:text-white"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                      <div>
+                        <div className="font-medium">Import Folder as Class...</div>
+                        <div className="text-[10px] text-slate-400">
+                          Add selected folder into tree
+                        </div>
+                      </div>
+                    </button>
+                  )}
+                  {onImportAsBaseFolder && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setIsImportMenuOpen(false);
+                        onImportAsBaseFolder();
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-indigo-600/25 hover:text-white"
+                    >
+                      <Layers className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                      <div>
+                        <div className="font-medium">Import as Base Folder...</div>
+                        <div className="text-[10px] text-slate-400">
+                          Create new Base Folder from root
+                        </div>
+                      </div>
+                    </button>
+                  )}
+                  {onImportProgress && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setIsImportMenuOpen(false);
+                        onImportProgress();
+                      }}
+                      className="flex w-full items-center gap-2 border-t border-slate-800 px-3 py-1.5 text-left hover:bg-indigo-600/25 hover:text-white"
+                    >
+                      <FolderInput className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                      <div>
+                        <div className="font-medium">Merge Base Folder...</div>
+                        <div className="text-[10px] text-slate-400">
+                          Merge indexed classes into current base
+                        </div>
+                      </div>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           )}
           <button
             type="button"
@@ -858,7 +971,11 @@ export function ClassTree({
           setNodeDropHint(null);
           setRootDropActive(true);
         }}
-        onDragLeave={() => setRootDropActive(false)}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setRootDropActive(false);
+          }
+        }}
         onDrop={(e) => {
           const draggedNodeId = e.dataTransfer.getData(CLASS_NODE_DRAG_MIME);
           setRootDropActive(false);

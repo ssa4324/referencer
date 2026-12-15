@@ -504,6 +504,17 @@ export function previewStagedRouteTargets(
   finalizedNamesByDir: Record<string, string[]> = {}
 ): Record<string, StagedRoutePreview> {
   const out: Record<string, StagedRoutePreview> = {};
+  const normalizedFinalizedByDir = new Map<string, string[]>();
+  for (const [rawDir, names] of Object.entries(finalizedNamesByDir)) {
+    const key = normalizeRel(rawDir).toLowerCase();
+    const prev = normalizedFinalizedByDir.get(key);
+    if (prev) {
+      prev.push(...names);
+    } else {
+      normalizedFinalizedByDir.set(key, [...names]);
+    }
+  }
+
   const dirTrack = new Map<
     string,
     { seq: number; occupiedLower: Set<string>; targetRelDir: string }
@@ -522,7 +533,7 @@ export function previewStagedRouteTargets(
 
     let tracker = dirTrack.get(dirKey);
     if (!tracker) {
-      const finalizedNames = finalizedNamesByDir[dirKey] ?? [];
+      const finalizedNames = normalizedFinalizedByDir.get(dirKey) ?? [];
       const existingVirtualNames = getDirectVirtualChildNames(state, targetRelDir);
       const existingVirtualFileNames = getDirectVirtualFileNames(
         state,
@@ -796,90 +807,31 @@ export function virtualCopyItems(
     occupiedLower.add(targetName.toLowerCase());
     const destRootRel = cleanDest ? `${cleanDest}/${targetName}` : targetName;
 
-    if (item.origin === 'draft') {
-      if (item.isDir) {
-        nextDirs.push(destRootRel);
-        const srcPrefixLower = `${cleanSrc.toLowerCase()}/`;
-        const copiedRelLower = new Set<string>();
-        for (const d of state.dirs) {
-          if (normalizeRel(d).toLowerCase().startsWith(srcPrefixLower)) {
-            const suffix = normalizeRel(d).slice(cleanSrc.length);
-            nextDirs.push(`${destRootRel}${suffix}`);
-          }
+    if (item.isDir) {
+      nextDirs.push(destRootRel);
+      const srcPrefixLower = `${cleanSrc.toLowerCase()}/`;
+      const copiedRelLower = new Set<string>();
+      for (const d of state.dirs) {
+        if (normalizeRel(d).toLowerCase().startsWith(srcPrefixLower)) {
+          const suffix = normalizeRel(d).slice(cleanSrc.length);
+          nextDirs.push(`${destRootRel}${suffix}`);
         }
-        for (const f of state.files) {
-          if (normalizeRel(f.relPath).toLowerCase().startsWith(srcPrefixLower)) {
-            const suffix = normalizeRel(f.relPath).slice(cleanSrc.length);
-            const rel = `${destRootRel}${suffix}`;
-            copiedRelLower.add(rel.toLowerCase());
-            nextFiles.push({
-              ...f,
-              id: makeId(),
-              relPath: rel,
-              manuallyEdited: true,
-            });
-          }
-        }
-        // Preserve existing finalized files inside hybrid draft/finalized folders
-        if (item.finalizedSubtree) {
-          for (const subDir of item.finalizedSubtree.dirs) {
-            if (normalizeRel(subDir).toLowerCase().startsWith(srcPrefixLower)) {
-              const suffix = normalizeRel(subDir).slice(cleanSrc.length);
-              nextDirs.push(`${destRootRel}${suffix}`);
-            }
-          }
-          for (const subFile of item.finalizedSubtree.files) {
-            const cleanSub = normalizeRel(subFile.relPath);
-            if (!cleanSub.toLowerCase().startsWith(srcPrefixLower)) continue;
-            const suffix = cleanSub.slice(cleanSrc.length);
-            const rel = `${destRootRel}${suffix}`;
-            if (copiedRelLower.has(rel.toLowerCase())) continue;
-            const fName = baseNameOf(cleanSub);
-            const dotIdx = fName.lastIndexOf('.');
-            nextFiles.push({
-              id: makeId(),
-              relPath: rel,
-              sourcePath: subFile.absPath,
-              originalName: dotIdx > 0 ? fName.slice(0, dotIdx) : fName,
-              ext: dotIdx > 0 ? fName.slice(dotIdx) : '',
-              sizeBytes: subFile.sizeBytes,
-              mtimeMs: subFile.mtimeMs,
-              manuallyEdited: true,
-            });
-          }
-        }
-      } else {
-        const srcFile = state.files.find(
-          (f) => normalizeRel(f.relPath).toLowerCase() === cleanSrc.toLowerCase()
-        );
-        if (srcFile) {
+      }
+      for (const f of state.files) {
+        if (normalizeRel(f.relPath).toLowerCase().startsWith(srcPrefixLower)) {
+          const suffix = normalizeRel(f.relPath).slice(cleanSrc.length);
+          const rel = `${destRootRel}${suffix}`;
+          copiedRelLower.add(rel.toLowerCase());
           nextFiles.push({
-            ...srcFile,
+            ...f,
             id: makeId(),
-            relPath: destRootRel,
+            relPath: rel,
             manuallyEdited: true,
           });
         }
       }
-    } else {
-      // Finalized item copied into virtual draft
-      if (!item.isDir && item.absPath) {
-        const dotIdx = itemName.lastIndexOf('.');
-        const stem = dotIdx > 0 ? itemName.slice(0, dotIdx) : itemName;
-        const ext = dotIdx > 0 ? itemName.slice(dotIdx) : '';
-        nextFiles.push({
-          id: makeId(),
-          relPath: destRootRel,
-          sourcePath: item.absPath,
-          originalName: stem,
-          ext,
-          sizeBytes: item.sizeBytes ?? 0,
-          mtimeMs: item.mtimeMs ?? Date.now(),
-          manuallyEdited: true,
-        });
-      } else if (item.isDir && item.finalizedSubtree) {
-        nextDirs.push(destRootRel);
-        const srcPrefixLower = `${cleanSrc.toLowerCase()}/`;
+      // Preserve any existing finalized files/subdirs inside the copied directory (including hybrid draft/finalized folders)
+      if (item.finalizedSubtree) {
         for (const subDir of item.finalizedSubtree.dirs) {
           if (normalizeRel(subDir).toLowerCase().startsWith(srcPrefixLower)) {
             const suffix = normalizeRel(subDir).slice(cleanSrc.length);
@@ -890,11 +842,13 @@ export function virtualCopyItems(
           const cleanSub = normalizeRel(subFile.relPath);
           if (!cleanSub.toLowerCase().startsWith(srcPrefixLower)) continue;
           const suffix = cleanSub.slice(cleanSrc.length);
+          const rel = `${destRootRel}${suffix}`;
+          if (copiedRelLower.has(rel.toLowerCase())) continue;
           const fName = baseNameOf(cleanSub);
           const dotIdx = fName.lastIndexOf('.');
           nextFiles.push({
             id: makeId(),
-            relPath: `${destRootRel}${suffix}`,
+            relPath: rel,
             sourcePath: subFile.absPath,
             originalName: dotIdx > 0 ? fName.slice(0, dotIdx) : fName,
             ext: dotIdx > 0 ? fName.slice(dotIdx) : '',
@@ -904,6 +858,32 @@ export function virtualCopyItems(
           });
         }
       }
+    } else if (item.origin === 'draft') {
+      const srcFile = state.files.find(
+        (f) => normalizeRel(f.relPath).toLowerCase() === cleanSrc.toLowerCase()
+      );
+      if (srcFile) {
+        nextFiles.push({
+          ...srcFile,
+          id: makeId(),
+          relPath: destRootRel,
+          manuallyEdited: true,
+        });
+      }
+    } else if (item.absPath) {
+      const dotIdx = itemName.lastIndexOf('.');
+      const stem = dotIdx > 0 ? itemName.slice(0, dotIdx) : itemName;
+      const ext = dotIdx > 0 ? itemName.slice(dotIdx) : '';
+      nextFiles.push({
+        id: makeId(),
+        relPath: destRootRel,
+        sourcePath: item.absPath,
+        originalName: stem,
+        ext,
+        sizeBytes: item.sizeBytes ?? 0,
+        mtimeMs: item.mtimeMs ?? Date.now(),
+        manuallyEdited: true,
+      });
     }
   }
 
